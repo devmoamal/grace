@@ -1,0 +1,178 @@
+namespace agent
+
+priv fn cli_test_pair_of(args: [str]) -> PairOptions fails { CliError } {
+    match parse_args(args)? {
+        .Pair(p) => p,
+        _ => fail CliError { message: "expected pair action" },
+    }
+}
+
+priv fn cli_test_run_of(args: [str]) -> RunOptions fails { CliError } {
+    match parse_args(args)? {
+        .Run(r) => r,
+        _ => fail CliError { message: "expected run action" },
+    }
+}
+
+priv fn cli_test_err(args: [str]) -> str {
+    match (try parse_args(args)).err() {
+        .Some(e) => e.message.clone(),
+        .None => "",
+    }
+}
+
+priv fn cli_test_status_of(args: [str]) -> bool {
+    match (try parse_args(args)).ok() {
+        .Some(a) => match a {
+            .Status => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn cli_test_kind(args: [str]) -> str {
+    match parse_args(args) ?? Action.Help {
+        .Help => "help",
+        .Version => "version",
+        .Status => "status",
+        .Pair(_) => "pair",
+        .Run(_) => "run",
+    }
+}
+
+test "no arguments shows help" {
+    assert cli_test_kind([]) == "help"
+    assert cli_test_status_of(["--help"]) == false
+}
+
+test "help and version flags" {
+    assert cli_test_kind(["--help"]) == "help"
+    assert cli_test_kind(["-h"]) == "help"
+    assert cli_test_kind(["--version"]) == "version"
+    assert cli_test_kind(["-V"]) == "version"
+    assert cli_test_kind(["pair", "--help"]) == "help"
+    assert cli_test_kind(["run", "--server", "http://x", "-h"]) == "help"
+    assert cli_test_kind(["status", "--help"]) == "help"
+}
+
+test "unknown command reports an error" {
+    let message = cli_test_err(["frobnicate"])
+    assert message.contains("unknown command")
+    assert message.contains("frobnicate")
+}
+
+test "normalizes pairing codes" {
+    assert normalize_code("abcd-efgh")? == "ABCDEFGH"
+    assert normalize_code("  ab cd - ef gh ")? == "ABCDEFGH"
+    assert normalize_code("a1b2-c3d4")? == "A1B2C3D4"
+    assert normalize_code("ABCD1234")? == "ABCD1234"
+    assert normalize_code("----")? == ""
+    assert normalize_code("ab\tcd\nef")? == "ABCDEF"
+}
+
+test "code character validation" {
+    assert is_code_char('A') == true
+    assert is_code_char('Z') == true
+    assert is_code_char('0') == true
+    assert is_code_char('9') == true
+    assert is_code_char('a') == false
+    assert is_code_char('-') == false
+    assert is_code_char('!') == false
+}
+
+test "pair parses server code and name" {
+    let p = cli_test_pair_of(["pair", "--server", "http://127.0.0.1:8787", "--code", "abcd-efgh", "--name", "My Laptop"])?
+    assert p.server == "http://127.0.0.1:8787"
+    assert p.code == "ABCDEFGH"
+    assert p.name == "My Laptop"
+}
+
+test "pair supports inline values and default name" {
+    let p = cli_test_pair_of(["pair", "--server=http://192.168.1.5:8787/", "--code=wxyz-1234"])?
+    assert p.server == "http://192.168.1.5:8787/"
+    assert p.code == "WXYZ1234"
+    assert p.name == "My Computer"
+}
+
+test "pair trims whitespace around the server URL" {
+    let p = cli_test_pair_of(["pair", "--server", "  http://host:8787  ", "--code", "ABCD1234", "--name", ""])?
+    assert p.server == "http://host:8787"
+    assert p.name == "My Computer"
+}
+
+test "pair rejects missing and invalid options" {
+    assert cli_test_err(["pair", "--code", "ABCD1234"]).contains("--server")
+    assert cli_test_err(["pair", "--server", "http://x"]).contains("--code")
+    assert cli_test_err(["pair", "--server", "http://x", "--code", "AB!D"]).contains("letters")
+    assert cli_test_err(["pair", "--server"]).contains("requires a value")
+    assert cli_test_err(["pair", "--bogus", "1"]).contains("unknown option")
+    assert cli_test_err(["pair", "--server", "http://x", "--code", "ABCD", "extra"]).contains("unexpected argument")
+}
+
+test "run uses defaults and accepts overrides" {
+    let d = cli_test_run_of(["run"])?
+    assert d.max_width == 1280
+    assert d.quality == 70
+    assert d.fps == 8
+    assert d.server.is_none()
+    assert d.token.is_none()
+    assert d.name.is_none()
+
+    let r = cli_test_run_of(["run", "--server", "http://h:1", "--token", "tok", "--name", "Box", "--max-width", "1920", "--quality", "85", "--fps", "15"])?
+    match r.server {
+        .Some(v) => assert v == "http://h:1",
+        .None => assert false,
+    }
+    assert r.max_width == 1920
+    assert r.quality == 85
+    assert r.fps == 15
+    match r.name {
+        .Some(v) => assert v == "Box",
+        .None => assert false,
+    }
+}
+
+test "run clamps numeric options" {
+    let low = cli_test_run_of(["run", "--fps", "0", "--quality", "0", "--max-width", "1"])?
+    assert low.fps == 1
+    assert low.quality == 1
+    assert low.max_width == 16
+
+    let high = cli_test_run_of(["run", "--fps", "240", "--quality", "101", "--max-width", "99999"])?
+    assert high.fps == 30
+    assert high.quality == 100
+    assert high.max_width == 16384
+}
+
+test "run rejects bad numeric and unknown options" {
+    assert cli_test_err(["run", "--fps", "fast"]).contains("--fps")
+    assert cli_test_err(["run", "--quality", "-5"]).contains("--quality")
+    assert cli_test_err(["run", "--max-width"]).contains("requires a value")
+    assert cli_test_err(["run", "--nope", "1"]).contains("unknown option")
+    assert cli_test_err(["run", "extra"]).contains("unexpected argument")
+    assert cli_test_err(["status", "extra"]).contains("unexpected argument")
+}
+
+test "status parses" {
+    assert cli_test_status_of(["status"]) == true
+    assert cli_test_status_of(["status", "--help"]) == false
+    assert cli_test_kind(["status"]) == "status"
+}
+
+test "blank detection" {
+    assert is_blank("") == true
+    assert is_blank("   \t\n") == true
+    assert is_blank(" x ") == false
+}
+
+test "usage text documents all commands and flags" {
+    let u = usage()
+    assert u.contains("pair --server")
+    assert u.contains("run [--server")
+    assert u.contains("status")
+    assert u.contains("--max-width")
+    assert u.contains("--quality")
+    assert u.contains("--fps")
+    assert u.contains("--token")
+}

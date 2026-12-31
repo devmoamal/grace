@@ -1,0 +1,184 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags-ignore: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.19
+
+jobs:
+  ui:
+    name: UI (typecheck / tests / build)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install dependencies
+        working-directory: ui
+        run: bun install --frozen-lockfile
+      - name: Typecheck
+        working-directory: ui
+        run: bun run typecheck
+      - name: Unit tests
+        working-directory: ui
+        run: bun run test
+      - name: Build
+        working-directory: ui
+        run: bun run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/dist
+
+  server:
+    name: Server (Blood check / tests / build)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld curl
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          echo "${BLOOD_VERSION}" > "$HOME/.blood/default-version"
+          sudo ln -sf "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood" /usr/local/bin/blood
+          blood --version
+        env:
+          BLOOD_CPU: generic
+      - name: Check
+        working-directory: server
+        run: blood check
+        env:
+          BLOOD_CPU: generic
+      - name: Unit tests
+        working-directory: server
+        run: blood test
+        env:
+          BLOOD_CPU: generic
+      - name: Lint
+        working-directory: server
+        run: blood lint --json > /tmp/server-lint.json || true
+        env:
+          BLOOD_CPU: generic
+      - name: Build release binary
+        working-directory: server
+        run: blood build server.main --release -o build/grace-server
+        env:
+          BLOOD_CPU: generic
+      - name: HTTP + security e2e
+        run: python3 tests/e2e.py server/build/grace-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: grace-server
+          path: server/build/grace-server
+
+  desktop:
+    name: Desktop agent (Linux tests / build / X11 smoke)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools and X11 libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld curl libx11-dev libxtst-dev libjpeg-turbo8-dev xvfb
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          echo "${BLOOD_VERSION}" > "$HOME/.blood/default-version"
+          sudo ln -sf "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood" /usr/local/bin/blood
+          blood --version
+        env:
+          BLOOD_CPU: generic
+      - name: Check / test / lint
+        working-directory: desktop
+        run: |
+          blood check
+          blood test
+          blood lint
+        env:
+          BLOOD_CPU: generic
+      - name: Build Linux release agent
+        working-directory: desktop
+        run: blood build agent.main --release -o dist/grace-agent-linux
+        env:
+          BLOOD_CPU: generic
+      - name: Native platform smoke test (Xvfb)
+        working-directory: desktop/platform
+        run: |
+          clang -std=c11 -O2 -Wall -Wextra -Werror linux_smoke.c linux.c -o /tmp/linux_smoke -lX11 -lXtst -ljpeg
+          xvfb-run -a /tmp/linux_smoke
+      - uses: actions/upload-artifact@v4
+        with:
+          name: grace-agent-linux
+          path: desktop/dist/grace-agent-linux
+
+  fullstack:
+    name: Full-stack (Chromium + Blood server + Blood agent + Xvfb)
+    runs-on: ubuntu-24.04
+    needs: [ui, server, desktop]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libx11-dev xvfb
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: grace-server
+          path: server/build
+      - uses: actions/download-artifact@v4
+        with:
+          name: grace-agent-linux
+          path: desktop/dist
+      - name: Install Playwright + Chromium
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+      - name: Run full-stack test
+        run: |
+          chmod +x server/build/grace-server desktop/dist/grace-agent-linux
+          node tests/fullstack.js
+
+  docker:
+    name: Docker image build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: grace:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test image
+        run: |
+          docker run -d --rm --name grace-ci -p 127.0.0.1:18790:8080 grace:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18790/api/health; then ok=1; break; fi
+            sleep 1
+          done
+          test "${ok:-0}" = "1"
+          curl -fsS http://127.0.0.1:18790/api/status
+          docker rm -f grace-ci

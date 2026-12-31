@@ -1,0 +1,729 @@
+/// A minimal HTTP/1.1 client built on `std.sys.Net`, `std.sys.Dns` and `std.sys.Poll`.
+///
+/// It speaks plain `http://` only: TLS is expected to terminate at a reverse proxy in front of
+/// Grace. Requests always send `Connection: close`, so the response body ends at either
+/// `Content-Length`, the last chunk, or EOF.
+///
+/// I/O is bounded: connect uses a timeout, then the socket is switched to non-blocking mode and
+/// every send/recv waits through `std.sys.Poll` against one overall deadline (covering connect,
+/// send and receive), so a stalled server or proxy cannot block the capture/input loop forever.
+/// Hostname resolution uses the OS resolver (with its own system timeouts); IP literals and
+/// `localhost` skip DNS entirely. Pure URL/head/chunk helpers are unit tested.
+namespace agent
+
+/// Largest response body (or accumulated response) accepted from the server.
+pub const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024
+
+/// Overall connect + send + receive deadline for one HTTP request, in seconds.
+pub const REQUEST_TIMEOUT_SECS: i64 = 15
+
+/// Poll token for the single socket watched by a request.
+priv const POLL_TOKEN_RAW: u64 = 1
+
+/// Largest single non-blocking receive appended to the response buffer.
+priv const RECV_CHUNK: u64 = 65536
+
+/// A transport or protocol failure with a short human-readable description. Messages never
+/// include request headers or the device token.
+pub struct HttpError {
+    pub message: str
+}
+
+/// A parsed `http://host[:port][/base]` URL.
+pub struct ParsedUrl {
+    pub host: str
+    pub port: u16
+    pub base_path: str
+}
+
+/// An HTTP response with its body copied out of the receive buffer.
+pub struct HttpResponse {
+    pub status: u16
+    pub body: Vec<u8>
+}
+
+/// Parsed status line and the headers this client cares about.
+@derive(Copy)
+pub struct HttpHead {
+    pub status: u16
+    pub content_length: Option<u64>
+    pub chunked: bool
+}
+
+/// Trims surrounding whitespace and trailing `/` characters from a server URL.
+pub fn trim_base_url(url: str) -> str {
+    let t = url.trim()
+    let end = t.len()
+    while end > 0 && t.byte(end - 1) == '/' {
+        end -= 1
+    }
+    t[..end].clone()
+}
+
+/// Parses `http://host[:port][/base]`. Rejects `https://` with a message pointing at the
+/// reverse-proxy / internal-URL setup. The URL must be printable ASCII without spaces or
+/// control characters, and the host may contain only letters, digits, `.`, `-`, `_`, or `:`
+/// (IPv6), so a crafted `--server` value cannot inject request lines or headers.
+pub fn parse_http_url(url: str) -> ParsedUrl fails { HttpError } {
+    let t = url.trim()
+    if !valid_url_text(t) {
+        fail HttpError { message: "server URL must be printable ASCII without spaces or control characters" }
+    }
+    if starts_with_ascii_ci(t, "https://") {
+        fail HttpError { message: "https:// URLs are not supported by this build: TLS must terminate at a reverse proxy; pass the internal http:// URL instead" }
+    }
+    if !starts_with_ascii_ci(t, "http://") {
+        fail HttpError { message: "server URL must start with http:// (got an unsupported scheme)" }
+    }
+    let rest = t[7..]
+    let slash = try {
+        rest.find("/")?
+    } catch {
+        std.NotFound { .. } => rest.len(),
+    }
+    let authority = rest[..slash]
+    let path_part = rest[slash..]
+    if authority.len() == 0 {
+        fail HttpError { message: "server URL is missing a host" }
+    }
+    let host: str = ""
+    let port: u16 = 80
+    if authority.byte(0) == '[' {
+        let close = try {
+            authority.find("]")?
+        } catch {
+            std.NotFound { .. } => fail HttpError { message: "invalid IPv6 host in server URL" },
+        }
+        if close <= 1 {
+            fail HttpError { message: "invalid IPv6 host in server URL" }
+        }
+        host = authority[1..close].clone()
+        let after = authority[close + 1..]
+        if after.len() > 0 {
+            if after.byte(0) != ':' {
+                fail HttpError { message: "unexpected characters after IPv6 host in server URL" }
+            }
+            port = parse_port(after[1..])?
+        }
+    } else {
+        let colon = try {
+            authority.find(":")?
+        } catch {
+            std.NotFound { .. } => authority.len(),
+        }
+        host = authority[..colon].clone()
+        if colon < authority.len() {
+            port = parse_port(authority[colon + 1..])?
+        }
+    }
+    if host.len() == 0 {
+        fail HttpError { message: "server URL is missing a host" }
+    }
+    if !valid_host_text(host) {
+        fail HttpError { message: "invalid host in server URL" }
+    }
+    ParsedUrl { host: host, port: port, base_path: normalize_base_path(path_part) }
+}
+
+/// Strips trailing slashes from a URL path prefix (`"/grace/"` becomes `"/grace"`, `"/"` becomes `""`).
+pub fn normalize_base_path(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    path[..end].clone()
+}
+
+/// Joins a base path prefix and an endpoint (`("", "/x")` and `("/grace", "/x")`).
+pub fn join_url_path(base_path: str, endpoint: str) -> str {
+    if base_path.len() == 0 {
+        endpoint.clone()
+    } else {
+        "$base_path$endpoint"
+    }
+}
+
+/// Value for the HTTP `Host` header of `url`. Any host containing `:` is bracketed (IPv6),
+/// regardless of port, so `http://[::1]` sends `Host: [::1]`.
+pub fn host_header(url: ParsedUrl) -> str {
+    if url.host.contains(":") {
+        if url.port == 80 {
+            "[${url.host}]"
+        } else {
+            "[${url.host}]:${url.port}"
+        }
+    } else if url.port == 80 {
+        url.host.clone()
+    } else {
+        "${url.host}:${url.port}"
+    }
+}
+
+/// Whether `s` is safe as an HTTP header value: non-empty printable ASCII (no CR/LF).
+pub fn valid_header_value(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 33 || b > 126 {
+            return false
+        }
+    }
+    true
+}
+
+/// Sends one request and reads the full response within `timeout_sec` overall (connect, send
+/// and receive). Headers never appear in error messages, so the bearer token cannot leak.
+pub fn request(
+    base_url: str,
+    method: str,
+    endpoint: str,
+    headers: [str],
+    body: [u8],
+    timeout_sec: i64,
+) -> HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { HttpError } {
+    let parsed = parse_http_url(base_url)?
+    let seconds = if timeout_sec < 1 { 1 } else { timeout_sec }
+    let deadline = std.sys.Clock.now() + seconds.to_u64() * 1_000_000_000
+    let addrs = resolve_addrs(parsed.host, parsed.port)?
+    if remaining_ns(deadline) == 0 {
+        fail HttpError { message: "request timed out before connecting to server" }
+    }
+    let fd = connect_any(addrs, deadline)?
+    defer std.sys.Net.close_quiet(move fd)
+    if remaining_ns(deadline) == 0 {
+        fail HttpError { message: "timed out connecting to server" }
+    }
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        std.sys.IoError { .. } => fail HttpError { message: "cannot switch server connection to non-blocking mode" },
+    }
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => fail HttpError { message: "cannot create poll queue for server connection" },
+    }
+    let path = join_url_path(parsed.base_path, endpoint)
+    let outgoing = build_request(host_header(parsed), method, path, headers, body)
+    let raw_fd = fd.borrow().raw_fd()
+    // Capture the exchange into a Result so the poller is closed on every path.
+    let outcome: Result<Vec<u8>, HttpError> = try exchange(mut poll, fd, raw_fd, outgoing, deadline)
+    std.sys.Poll.close(mut poll) ?? ()
+    let raw = outcome?
+    parse_response(raw.view_of())?
+}
+
+/// Serializes a complete HTTP/1.1 request.
+pub fn build_request(host: str, method: str, path: str, headers: [str], body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256 + body.len())
+    out.push_str("$method $path HTTP/1.1\r\n")
+    out.push_str("Host: $host\r\n")
+    out.push_str("User-Agent: grace-agent/${VERSION}\r\n")
+    for i in 0..headers.len() {
+        out.push_str(headers[i])
+        out.push_str("\r\n")
+    }
+    out.push_str("Content-Length: ${body.len()}\r\n")
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// Index just past the `\r\n\r\n` that ends the response head.
+pub fn find_header_end(data: [u8]) -> Option<u64> {
+    let n = data.len()
+    let at = std.bytes.find(data, 0, n, b"\r\n\r\n")
+    if at == n { .None } else { .Some(at + 4) }
+}
+
+/// Parses the status line and `Content-Length` / `Transfer-Encoding` headers.
+pub fn parse_head(data: [u8]) -> Option<HttpHead> {
+    let head_end = match find_header_end(data) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let head = data[..head_end - 4]
+    let text = try {
+        std.text.from_utf8_slice(head)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let lines = text.lines()
+    if lines.len() == 0 {
+        return .None
+    }
+    let status_line = lines[0]
+    let sp = try {
+        status_line.find(" ")?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    let rest = status_line[sp + 1..]
+    let sp2 = try {
+        rest.find(" ")?
+    } catch {
+        std.NotFound { .. } => rest.len(),
+    }
+    let code_text = rest[..sp2]
+    let code_n = try {
+        std.num.parse_u64(code_text)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if code_n < 100 || code_n > 999 {
+        return .None
+    }
+    let content_length: Option<u64> = .None
+    let chunked = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = try {
+            line.find(":")?
+        } catch {
+            std.NotFound { .. } => line.len(),
+        }
+        if colon < line.len() {
+            let name = line[..colon].trim()
+            let value = line[colon + 1..].trim()
+            if ascii_eq_ci(name, "content-length") {
+                let n = try {
+                    std.num.parse_u64(value)?
+                } catch {
+                    std.Malformed { .. } => return .None,
+                    std.Overflow { .. } => return .None,
+                }
+                content_length = .Some(n)
+            } else if ascii_eq_ci(name, "transfer-encoding") && contains_ascii_ci(value, "chunked") {
+                chunked = true
+            }
+        }
+    }
+    .Some(HttpHead { status: code_n.to_u16(), content_length: content_length, chunked: chunked })
+}
+
+/// Whether `data` holds a complete HTTP response, given its framing headers.
+pub fn response_complete(data: [u8]) -> bool {
+    let head_end = match find_header_end(data) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let head = match parse_head(data) {
+        .Some(h) => h,
+        .None => return false,
+    }
+    let body = data[head_end..]
+    if head.chunked {
+        match decode_chunked(body) {
+            .Some(_) => true,
+            .None => false,
+        }
+    } else if head.content_length is .Some(want) {
+        body.len() >= want
+    } else {
+        false
+    }
+}
+
+/// Decodes a complete `Transfer-Encoding: chunked` body, or returns `None` when more bytes are
+/// needed / the stream is malformed.
+pub fn decode_chunked(data: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let n = data.len()
+    let at: u64 = 0
+    loop {
+        let line_end = std.bytes.find(data, at, n, b"\r\n")
+        if line_end == n {
+            return .None
+        }
+        let size = match parse_chunk_size(data[at..line_end]) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        at = line_end + 2
+        if size == 0 {
+            // The zero-size chunk is followed by optional trailers and a blank line.
+            let end = std.bytes.find(data, at, n, b"\r\n")
+            if end == n {
+                return .None
+            }
+            return .Some(out)
+        }
+        if size > n || at + size + 2 > n {
+            return .None
+        }
+        let size_u = size
+        for i in 0..size_u {
+            out.push(data[at + i])
+        }
+        if data[at + size_u] != '\r' || data[at + size_u + 1] != '\n' {
+            return .None
+        }
+        at = at + size_u + 2
+    }
+}
+
+/// Parses a hexadecimal chunk size, allowing `;ext` chunk extensions.
+pub fn parse_chunk_size(line: [u8]) -> Option<u64> {
+    let value: u64 = 0
+    let digits: u64 = 0
+    for i in 0..line.len() {
+        let b = line[i]
+        let d: u64 = 0
+        if b >= '0' && b <= '9' {
+            d = (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            d = (b - 'a' + 10).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            d = (b - 'A' + 10).to_u64()
+        } else if b == ';' || b == ' ' || b == '\t' {
+            break
+        } else {
+            return .None
+        }
+        if digits >= 15 {
+            return .None
+        }
+        value = value * 16 + d
+        digits += 1
+    }
+    if digits == 0 { .None } else { .Some(value) }
+}
+
+/// Parses a complete HTTP response into status and body bytes.
+pub fn parse_response(data: [u8]) -> HttpResponse fails { HttpError } {
+    let head_end = match find_header_end(data) {
+        .Some(v) => v,
+        .None => fail HttpError { message: "server closed the connection before sending a complete response" },
+    }
+    let head = match parse_head(data) {
+        .Some(h) => h,
+        .None => fail HttpError { message: "server sent a malformed HTTP response" },
+    }
+    let raw = data[head_end..]
+    let body: Vec<u8> = []
+    if head.chunked {
+        match decode_chunked(raw) {
+            .Some(decoded) => body = decoded,
+            .None => fail HttpError { message: "server sent an incomplete chunked response" },
+        }
+    } else if head.content_length is .Some(want) {
+        if raw.len() < want {
+            fail HttpError { message: "server sent a truncated response" }
+        }
+        let count = want
+        for i in 0..count {
+            body.push(raw[i])
+        }
+    } else {
+        body.push_bytes(raw)
+    }
+    HttpResponse { status: head.status, body: body }
+}
+
+/// Whether `err` means "nothing ready right now, retry after polling" (EAGAIN/EWOULDBLOCK or
+/// an interrupted system call).
+pub fn retryable_io(err: std.sys.IoError) -> bool {
+    err.kind is .WouldBlock || err.is_interrupted()
+}
+
+/// Case-insensitive ASCII prefix test.
+pub fn starts_with_ascii_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if lower_ascii(s.byte(i)) != lower_ascii(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Case-insensitive ASCII equality.
+pub fn ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if lower_ascii(a.byte(i)) != lower_ascii(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Case-insensitive ASCII substring test.
+pub fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let n = haystack.len()
+    let m = needle.len()
+    if m == 0 {
+        return true
+    }
+    if n < m {
+        return false
+    }
+    let last = n - m
+    for i in 0..last + 1 {
+        let mismatch = for j in 0..m {
+            if lower_ascii(haystack.byte(i + j)) != lower_ascii(needle.byte(j)) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !mismatch {
+            return true
+        }
+    }
+    false
+}
+
+/// Registers the connected non-blocking socket with `poll`, sends the request, and reads the
+/// complete response, all before `deadline` (a `std.sys.Clock.now()` nanosecond timestamp).
+priv fn exchange(
+    mut poll: std.sys.Poller,
+    fd: std.os.Fd,
+    raw_fd: i32,
+    outgoing: std.bytes.Bytes,
+    deadline: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpError } {
+    let token = std.sys.Token { raw: POLL_TOKEN_RAW }
+    let interest = std.sys.Interest.of(.Readable).with(.Writable)
+    let registered: bool = try {
+        std.sys.Poll.register(mut poll, raw_fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !registered {
+        fail HttpError { message: "cannot watch server connection" }
+    }
+    send_all(mut poll, fd, outgoing, deadline)?
+    recv_all(mut poll, fd, deadline)?
+}
+
+/// Writes `outgoing` to the non-blocking socket, polling for writability while it would block.
+priv fn send_all(
+    mut poll: std.sys.Poller,
+    fd: std.os.Fd,
+    outgoing: std.bytes.Bytes,
+    deadline: u64,
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpError } {
+    let events = Vec.with_capacity(4)
+    let total = outgoing.len()
+    let sent: u64 = 0
+    while sent < total {
+        let rem = remaining_ns(deadline)
+        if rem == 0 {
+            fail HttpError { message: "timed out sending request to server" }
+        }
+        let wrote: Option<u64> = try {
+            .Some(std.sys.Net.send_from(fd, outgoing, sent)?)
+        } catch {
+            err => if retryable_io(err) { .None } else { fail HttpError { message: "failed to send request to server" } },
+        }
+        match wrote {
+            .Some(0) => fail HttpError { message: "server closed the connection while reading the request" },
+            .Some(n) => sent += n,
+            .None => wait_io(mut poll, mut events, rem)?,
+        }
+    }
+}
+
+/// Reads until EOF or a complete HTTP response has arrived, polling for readability while the
+/// non-blocking socket would block.
+priv fn recv_all(
+    mut poll: std.sys.Poller,
+    fd: std.os.Fd,
+    deadline: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpError } {
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let events = Vec.with_capacity(4)
+    loop {
+        if response_complete(buf.view_of()) {
+            break
+        }
+        let rem = remaining_ns(deadline)
+        if rem == 0 {
+            fail HttpError { message: "timed out waiting for server response" }
+        }
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut buf, RECV_CHUNK)?)
+        } catch {
+            err => if retryable_io(err) { .None } else { fail HttpError { message: "failed to read response from server" } },
+        }
+        match got {
+            .Some(0) => break,
+            .Some(_) => {
+                if buf.len() > MAX_RESPONSE_BYTES {
+                    fail HttpError { message: "server response exceeded ${MAX_RESPONSE_BYTES} bytes" }
+                }
+            },
+            .None => wait_io(mut poll, mut events, rem)?,
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Waits up to `timeout_ns` for the socket to become ready (or the wait to be interrupted).
+priv fn wait_io(
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    timeout_ns: u64,
+) -> () needs { std.sys.Poll } fails { HttpError } {
+    try {
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(timeout_ns))?
+    } catch {
+        std.sys.IoError { .. } => fail HttpError { message: "failed waiting for the server connection" },
+    }
+}
+
+/// Nanoseconds left before `deadline`, or 0 once it has passed.
+priv fn remaining_ns(deadline: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { 0 } else { deadline - now }
+}
+
+/// Whole seconds left before `deadline`, rounded up (0 once it has passed).
+priv fn remaining_secs(deadline: u64) -> i64 needs { std.sys.Clock } {
+    let ns = remaining_ns(deadline)
+    if ns == 0 {
+        0
+    } else {
+        ((ns + 999_999_999) / 1_000_000_000).to_i64()
+    }
+}
+
+/// Resolves `host` into socket addresses to try in order.
+priv fn resolve_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { HttpError } {
+    let addrs: Vec<std.sys.SocketAddr> = []
+    let v4: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(host)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match v4 {
+        .Some(ip) => {
+            addrs.push(std.sys.SocketAddr.v4(ip, port))
+            return addrs
+        },
+        .None => (),
+    }
+    let v6: Option<std.sys.Ipv6Addr> = try {
+        .Some(std.sys.Ipv6Addr.parse(host)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match v6 {
+        .Some(ip) => {
+            addrs.push(std.sys.SocketAddr.v6(ip, port))
+            return addrs
+        },
+        .None => (),
+    }
+    if host == "localhost" {
+        addrs.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port))
+        return addrs
+    }
+    let resolved = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        _ => fail HttpError { message: "cannot resolve host '$host'" },
+    }
+    for i in 0..resolved.len() {
+        let text = resolved[i]
+        let a4: Option<std.sys.Ipv4Addr> = try {
+            .Some(std.sys.Ipv4Addr.parse(text)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        match a4 {
+            .Some(ip) => addrs.push(std.sys.SocketAddr.v4(ip, port)),
+            .None => {
+                let a6: Option<std.sys.Ipv6Addr> = try {
+                    .Some(std.sys.Ipv6Addr.parse(text)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                match a6 {
+                    .Some(ip) => addrs.push(std.sys.SocketAddr.v6(ip, port)),
+                    .None => (),
+                }
+            },
+        }
+    }
+    if addrs.len() == 0 {
+        fail HttpError { message: "cannot resolve host '$host'" }
+    }
+    addrs
+}
+
+/// Dials the first reachable address, giving each attempt the time left before `deadline`.
+priv fn connect_any(addrs: Vec<std.sys.SocketAddr>, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { HttpError } {
+    for i in 0..addrs.len() {
+        let budget = remaining_secs(deadline)
+        if budget <= 0 {
+            break
+        }
+        let timeout = std.os.Timespec { sec: budget, nsec: 0 }
+        let dialed: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.connect(addrs[i], .Some(timeout))?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match dialed {
+            .Some(fd) => return fd,
+            .None => (),
+        }
+    }
+    if remaining_secs(deadline) <= 0 {
+        fail HttpError { message: "timed out connecting to server" }
+    }
+    fail HttpError { message: "cannot connect to server (connection refused or unreachable)" }
+}
+
+priv fn parse_port(s: str) -> u16 fails { HttpError } {
+    let n = try {
+        std.num.parse_u64(s)?
+    } catch {
+        _ => fail HttpError { message: "invalid port in server URL" },
+    }
+    if n == 0 || n > 65535 {
+        fail HttpError { message: "port out of range in server URL" }
+    }
+    n.to_u16()
+}
+
+/// Printable ASCII only: no spaces, tabs, CR/LF, other controls, or non-ASCII bytes. This
+/// applies to the scheme, authority and path so nothing can inject request lines or headers.
+priv fn valid_url_text(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 33 || b > 126 {
+            return false
+        }
+    }
+    true
+}
+
+/// Hostnames, IPv4 literals and (unbracketed) IPv6 literals only.
+priv fn valid_host_text(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_' || b == ':'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}

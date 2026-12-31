@@ -1,0 +1,17 @@
+namespace agent
+
+test "unpacking screen dimensions" {
+    assert unpack_width(0x0000_0780_0000_0438) == 1920
+    assert unpack_height(0x0000_0780_0000_0438) == 1080
+    assert unpack_width(0) == 0
+    assert unpack_height(0) == 0
+    assert unpack_width(0x0000_0500_0000_02d0) == 1280
+    assert unpack_height(0x0000_0500_0000_02d0) == 720
+    assert unpack_width(0xffff_ffff_ffff_ffff) == 4294967295
+    assert unpack_height(0xffff_ffff_ffff_ffff) == 4294967295
+}
+
+test "capture buffer is capped at the 2 MiB server frame limit" {
+    assert MAX_CAPTURE_BYTES == 2 * 1024 * 1024
+    assert MAX_CAPTURE_BYTES == 2097152
+}

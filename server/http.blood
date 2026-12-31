@@ -1,0 +1,686 @@
+/// Minimal HTTP/1.1 server for Grace on one non-blocking poll loop.
+/// One request per connection, Connection: close, bounded headers and bodies.
+namespace server
+
+const MAX_HEAD: u64 = 16384
+const MAX_BODY_SMALL: u64 = 65536
+const MAX_BODY_FRAME: u64 = 2097152
+const LISTENER_TOKEN: u64 = 9223372036854775808
+const CONN_IDLE_NS: u64 = 15000000000
+const CONN_DEADLINE_NS: u64 = 30000000000
+const MAX_CONNS: u64 = 128
+
+struct HttpReq {
+    method: str,
+    path: str,
+    query: str,
+    content_type: str,
+    authorization: str,
+    cookie: str,
+    csrf: str,
+    forwarded_proto: str,
+    h_width: str,
+    h_height: str,
+    h_origin: str,
+    h_host: str,
+}
+
+struct Header {
+    name: str,
+    value: str,
+}
+
+struct Resp {
+    status: u16,
+    content_type: str,
+    body: std.bytes.Bytes,
+    set_cookie: str,
+    cache_control: str,
+    csp: bool,
+    extra: Vec<Header>,
+    omit_body: bool,
+}
+
+struct Conn {
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    responded: bool,
+    prepared: bool,
+    head_end: u64,
+    body_start: u64,
+    content_length: u64,
+    total_needed: u64,
+    last_active: u64,
+    started: u64,
+}
+
+struct Step {
+    moved: u64,
+    blocked: bool,
+    ended: bool,
+    failed: bool,
+}
+
+fn resp_bytes(status: u16, content_type: str, move body: std.bytes.Bytes) -> Resp {
+    Resp {
+        status: status
+        content_type: content_type.clone()
+        body: body
+        set_cookie: ""
+        cache_control: "no-store"
+        csp: false
+        extra: []
+        omit_body: false
+    }
+}
+
+fn resp_json(status: u16, js: str) -> Resp {
+    let b = std.bytes.Bytes.new()
+    b.push_str(js)
+    resp_bytes(status, "application/json; charset=utf-8", move b)
+}
+
+fn resp_error(status: u16, code: str, message: str) -> Resp {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"error\":{\"code\":")
+    json_escape(mut b, code)
+    b.push_str(",\"message\":")
+    json_escape(mut b, message)
+    b.push_str("}}")
+    resp_bytes(status, "application/json; charset=utf-8", move b)
+}
+
+fn resp_empty(status: u16) -> Resp {
+    resp_bytes(status, "application/json; charset=utf-8", move std.bytes.Bytes.new())
+}
+
+fn resp_header(mut r: Resp, name: str, value: str) {
+    r.extra.push(Header { name: name.clone(), value: value.clone() })
+}
+
+fn json_escape(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            let hi = (b >> 4u8) & 15u8
+            let lo = b & 15u8
+            out.push_byte(hex_digit(hi))
+            out.push_byte(hex_digit(lo))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 {
+        48u8 + v
+    } else {
+        87u8 + v
+    }
+}
+
+fn status_text(code: u16) -> str {
+    if code == 200u16 { "OK" }
+    else if code == 201u16 { "Created" }
+    else if code == 204u16 { "No Content" }
+    else if code == 302u16 { "Found" }
+    else if code == 400u16 { "Bad Request" }
+    else if code == 401u16 { "Unauthorized" }
+    else if code == 403u16 { "Forbidden" }
+    else if code == 404u16 { "Not Found" }
+    else if code == 405u16 { "Method Not Allowed" }
+    else if code == 409u16 { "Conflict" }
+    else if code == 411u16 { "Length Required" }
+    else if code == 413u16 { "Payload Too Large" }
+    else if code == 415u16 { "Unsupported Media Type" }
+    else if code == 429u16 { "Too Many Requests" }
+    else if code == 431u16 { "Request Header Fields Too Large" }
+    else if code == 500u16 { "Internal Server Error" }
+    else if code == 501u16 { "Not Implemented" }
+    else { "OK" }
+}
+
+fn build_response(mut out: std.bytes.Bytes, resp: Resp, head: bool) {
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status.to_u64())
+    out.push_str(" ")
+    out.push_str(status_text(resp.status))
+    if resp.status != 204u16 {
+        out.push_str("\r\nContent-Type: ")
+        out.push_str(resp.content_type)
+        out.push_str("\r\nContent-Length: ")
+        out.push_u64(resp.body.len())
+    }
+    out.push_str("\r\nConnection: close\r\nCache-Control: ")
+    out.push_str(resp.cache_control)
+    out.push_str("\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\n")
+    if resp.set_cookie.len() > 0 {
+        out.push_str("Set-Cookie: ")
+        out.push_str(resp.set_cookie)
+        out.push_str("\r\n")
+    }
+    if resp.csp {
+        out.push_str("Content-Security-Policy: default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'\r\n")
+    }
+    for i in 0..resp.extra.len() {
+        out.push_str(resp.extra[i].name)
+        out.push_str(": ")
+        out.push_str(resp.extra[i].value)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if resp.status != 204u16 && !head && !resp.omit_body {
+        out.push_bytes(resp.body.view_of())
+    }
+}
+
+fn find_crlfcrlf(bytes: [u8]) -> Option<u64> {
+    let n = bytes.len()
+    if n < 4u64 {
+        return .None
+    }
+    let lim = n - 3u64
+    loop (pos: u64 = 0u64) {
+        if pos >= lim {
+            break .None
+        }
+        let cr = std.bytes.find_byte(bytes, pos, lim, 13u8)
+        if cr >= lim {
+            break .None
+        }
+        if std.bytes.load_u32_le(bytes, cr) == 0x0a0d0a0du32 {
+            break .Some(cr)
+        }
+        continue(cr + 1u64)
+    }
+}
+
+fn find_line_end(bytes: [u8], from: u64, limit: u64) -> u64 {
+    if limit < 2u64 {
+        return limit
+    }
+    let lim = limit - 1u64
+    loop (i: u64 = from) {
+        if i >= lim {
+            break limit
+        }
+        let cr = std.bytes.find_byte(bytes, i, lim, 13u8)
+        if cr >= lim {
+            break limit
+        }
+        if bytes[cr + 1u64] == 10u8 {
+            break cr
+        }
+        continue(cr + 1u64)
+    }
+}
+
+fn trim_range(bytes: [u8], from: u64, to: u64) -> (u64, u64) {
+    let a = from
+    let b = to
+    while a < b && (bytes[a] == 32u8 || bytes[a] == 9u8) {
+        a += 1u64
+    }
+    while b > a && (bytes[b - 1u64] == 32u8 || bytes[b - 1u64] == 9u8) {
+        b -= 1u64
+    }
+    (a, b)
+}
+
+fn bytes_to_str_opt(bytes: [u8], from: u64, to: u64) -> Option<str> {
+    try {
+        .Some(std.bytes.to_str(bytes[from..to])?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn all_ascii_digits(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Count header lines named `name` in the request head ending at `head_end`.
+fn header_count(bytes: [u8], head_end: u64, name: str) -> u64 {
+    let first = find_line_end(bytes, 0u64, head_end)
+    if first >= head_end {
+        return 0u64
+    }
+    let start = first + 2u64
+    let count = 0u64
+    loop (at: u64 = start) {
+        if at >= head_end {
+            break count
+        }
+        let end = find_line_end(bytes, at, head_end + 2u64)
+        if end > head_end {
+            break count
+        }
+        let colon = std.bytes.find_byte(bytes, at, end, 58u8)
+        if colon < end && std.bytes.eq_ignore_ascii_case(bytes, at, colon, name) {
+            count += 1u64
+        }
+        if end >= head_end {
+            break count
+        }
+        continue(end + 2u64)
+    }
+}
+
+/// Value of header `name` in the request head ending at `head_end`.
+fn header_value(bytes: [u8], head_end: u64, name: str) -> Option<str> {
+    let first = find_line_end(bytes, 0u64, head_end)
+    if first >= head_end {
+        return .None
+    }
+    let start = first + 2u64
+    loop (at: u64 = start) {
+        if at >= head_end {
+            break .None
+        }
+        let end = find_line_end(bytes, at, head_end + 2u64)
+        if end > head_end {
+            break .None
+        }
+        let colon = std.bytes.find_byte(bytes, at, end, 58u8)
+        if colon < end && std.bytes.eq_ignore_ascii_case(bytes, at, colon, name) {
+            let (a, b) = trim_range(bytes, colon + 1u64, end)
+            break bytes_to_str_opt(bytes, a, b)
+        }
+        if end >= head_end {
+            break .None
+        }
+        continue(end + 2u64)
+    }
+}
+
+/// Parse request line and locate headers; returns .Some(status) on a refusal.
+fn inspect_head(mut c: Conn) -> Option<u16> {
+    let bytes = c.inbox.view_of()
+    let .Some(idx) = find_crlfcrlf(bytes) else { return .None }
+    if idx > MAX_HEAD {
+        return .Some(431u16)
+    }
+    let first = find_line_end(bytes, 0u64, idx)
+    if first >= idx {
+        return .Some(400u16)
+    }
+    let sp1 = std.bytes.find_byte(bytes, 0u64, first, 32u8)
+    if sp1 >= first || sp1 == 0u64 {
+        return .Some(400u16)
+    }
+    let sp2 = std.bytes.find_byte(bytes, sp1 + 1u64, first, 32u8)
+    if sp2 >= first || sp2 <= sp1 + 1u64 {
+        return .Some(400u16)
+    }
+    if bytes[sp1 + 1u64] != 47u8 {
+        return .Some(400u16)
+    }
+    let .Some(target) = bytes_to_str_opt(bytes, sp1 + 1u64, sp2) else { return .Some(400u16) }
+    if header_value(bytes, idx, "Transfer-Encoding") is .Some(_) {
+        return .Some(501u16)
+    }
+    if header_count(bytes, idx, "Content-Length") > 1u64 {
+        return .Some(400u16)
+    }
+    let cl: u64 = if header_value(bytes, idx, "Content-Length") is .Some(v) {
+        if !all_ascii_digits(v) {
+            return .Some(400u16)
+        }
+        let parsed: Option<u64> = try {
+            .Some(std.num.parse_u64(v)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow {} => .None,
+        }
+        let .Some(n) = parsed else { return .Some(400u16) }
+        n
+    } else {
+        0u64
+    }
+    let cap = if target.starts_with("/api/agent/frame") { MAX_BODY_FRAME } else { MAX_BODY_SMALL }
+    if cl > cap {
+        return .Some(413u16)
+    }
+    c.head_end = idx
+    c.body_start = idx + 4u64
+    c.content_length = cl
+    c.total_needed = c.body_start + cl
+    c.prepared = true
+    .None
+}
+
+/// Parse the complete request metadata. Assumes inspect_head set prepared.
+fn parse_req(c: Conn) -> Option<HttpReq> {
+    let bytes = c.inbox.view_of()
+    let idx = c.head_end
+    let first = find_line_end(bytes, 0u64, idx)
+    let sp1 = std.bytes.find_byte(bytes, 0u64, first, 32u8)
+    let sp2 = std.bytes.find_byte(bytes, sp1 + 1u64, first, 32u8)
+    let .Some(method) = bytes_to_str_opt(bytes, 0u64, sp1) else { return .None }
+    let .Some(target) = bytes_to_str_opt(bytes, sp1 + 1u64, sp2) else { return .None }
+    let qpos = std.text.find_byte_in(target, 0u64, target.len(), 63u8)
+    let path: str = if qpos < target.len() { target[0u64..qpos].clone() } else { target.clone() }
+    let query: str = if qpos < target.len() { target[qpos + 1u64..target.len()].clone() } else { "" }
+    .Some(HttpReq {
+        method: method
+        path: path
+        query: query
+        content_type: header_value(bytes, idx, "Content-Type") ?? ""
+        authorization: header_value(bytes, idx, "Authorization") ?? ""
+        cookie: header_value(bytes, idx, "Cookie") ?? ""
+        csrf: header_value(bytes, idx, "X-Grace-CSRF") ?? ""
+        forwarded_proto: header_value(bytes, idx, "X-Forwarded-Proto") ?? ""
+        h_width: header_value(bytes, idx, "X-Grace-Width") ?? ""
+        h_height: header_value(bytes, idx, "X-Grace-Height") ?? ""
+        h_origin: header_value(bytes, idx, "Origin") ?? ""
+        h_host: header_value(bytes, idx, "Host") ?? ""
+    })
+}
+
+fn process_conn(mut app: App, mut c: Conn) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if c.responded {
+        return
+    }
+    if !c.prepared {
+        if inspect_head(mut c) is .Some(code) {
+            let resp = resp_error(code, "bad_request", "Invalid or oversized request")
+            build_response(mut c.outbox, resp, false)
+            c.responded = true
+            return
+        }
+        if !c.prepared {
+            return
+        }
+    }
+    if c.inbox.len() < c.total_needed {
+        return
+    }
+    let .Some(req) = parse_req(c) else {
+        let resp = resp_error(400u16, "bad_request", "Malformed request")
+        build_response(mut c.outbox, resp, false)
+        c.responded = true
+        return
+    }
+    let is_head = req.method == "HEAD"
+    let body = c.inbox.view_range(c.body_start, c.total_needed)
+    let resp = handle_request(mut app, req, body)
+    build_response(mut c.outbox, resp, is_head)
+    c.responded = true
+}
+
+// ---- socket helpers ----
+
+fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => Step { moved: 0u64, blocked: true, ended: false, failed: false },
+        .Other { code } => if code == std.os.EINTR {
+            Step { moved: 0u64, blocked: true, ended: false, failed: false }
+        } else {
+            Step { moved: 0u64, blocked: false, ended: false, failed: true }
+        },
+        _ => Step { moved: 0u64, blocked: false, ended: false, failed: true },
+    }
+}
+
+fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        },
+    }
+}
+
+fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    watch_token(mut poll, fd, fd.to_u64() + 1u64, interest)
+}
+
+fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 32768u64)?
+        if n == 0u64 {
+            Step { moved: 0u64, blocked: false, ended: true, failed: false }
+        } else {
+            Step { moved: n, blocked: false, ended: false, failed: false }
+        }
+    } catch {
+        err => step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        Step { moved: std.sys.Net.send_from(f, tx, from)?, blocked: false, ended: false, failed: false }
+    } catch {
+        err => step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+fn flush(mut poll: std.sys.Poller, fd: i32, mut c: Conn) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let outcome = loop (at: u64 = 0u64, dead: bool = false) {
+        if at == c.outbox.len() {
+            break (at, dead)
+        }
+        let st = write_some(fd, c.outbox, at)
+        if st.failed || st.ended {
+            break (at, true)
+        }
+        if st.blocked || st.moved == 0u64 {
+            break (at, false)
+        }
+        continue(at + st.moved, false)
+    }
+    let sent = outcome.0
+    let dead = outcome.1
+    c.outbox.consume(sent)
+    if dead || c.outbox.len() == 0u64 {
+        return false
+    }
+    watch(mut poll, fd, std.sys.Interest.of(.Writable))
+}
+
+fn accept_all(mut app: App, mut conns: Map<i32, Conn>, mut poll: std.sys.Poller, listener: i32, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        let .Some(client) = next else { break }
+        let fd = std.os.into_raw(move client)
+        if conns.len() >= MAX_CONNS {
+            close_fd(fd)
+            continue
+        }
+        let c = Conn {
+            inbox: std.bytes.Bytes.with_capacity(4096u64)
+            outbox: std.bytes.Bytes.with_capacity(4096u64)
+            responded: false
+            prepared: false
+            head_end: 0u64
+            body_start: 0u64
+            content_length: 0u64
+            total_needed: 0u64
+            last_active: now
+            started: now
+        }
+        if watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+            conns.insert(fd, c)
+        } else {
+            close_fd(fd)
+        }
+        continue
+    }
+}
+
+fn on_client(mut app: App, mut conns: Map<i32, Conn>, mut poll: std.sys.Poller, fd: i32, writable: bool, dead: bool, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if !conns.contains(fd) {
+        return
+    }
+    let held = conns.remove(fd)
+    let .Some(c) = held else { return }
+    if dead {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+        return
+    }
+    if writable {
+        let open = flush(mut poll, fd, mut c)
+        if open {
+            c.last_active = now
+            conns.insert(fd, move c)
+        } else {
+            std.sys.Poll.deregister(mut poll, fd) ?? ()
+            close_fd(fd)
+        }
+        return
+    }
+    let st = read_some(fd, mut c.inbox)
+    if st.ended || st.failed {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+        return
+    }
+    if st.blocked {
+        if !watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+            close_fd(fd)
+        } else {
+            conns.insert(fd, move c)
+        }
+        return
+    }
+    c.last_active = now
+    process_conn(mut app, mut c)
+    if c.responded {
+        let open = flush(mut poll, fd, mut c)
+        if open {
+            conns.insert(fd, move c)
+        } else {
+            std.sys.Poll.deregister(mut poll, fd) ?? ()
+            close_fd(fd)
+        }
+    } else if c.inbox.len() > MAX_HEAD && !c.prepared {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+    } else if !watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+        close_fd(fd)
+    } else {
+        conns.insert(fd, move c)
+    }
+}
+
+fn cleanup_idle(mut conns: Map<i32, Conn>, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let stale = Vec.with_capacity(4u64)
+    let keys = conns.keys_view()
+    for i in 0..keys.len() {
+        let fd = keys[i]
+        if conns.get_view(fd) is .Some(c) {
+            if now - c.last_active > CONN_IDLE_NS || now - c.started > CONN_DEADLINE_NS {
+                stale.push(fd)
+            }
+        }
+    }
+    for i in 0..stale.len() {
+        let fd = stale[i]
+        let _ = conns.remove(fd)
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+    }
+}
+
+fn serve_loop(mut app: App, mut poll: std.sys.Poller, mut conns: Map<i32, Conn>, raw_listener: i32) -> std.sys.IoError needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(250_000_000u64))?
+            let now_ns = std.sys.Clock.now()
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == LISTENER_TOKEN {
+                    accept_all(mut app, mut conns, mut poll, raw_listener, now_ns)
+                } else {
+                    on_client(mut app, mut conns, mut poll, (ev.token.raw - 1u64).to_i32(), ev.writable, ev.hangup || ev.error, now_ns)
+                }
+            }
+            cleanup_idle(mut conns, mut poll, std.sys.Clock.now())
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        match failed {
+            .Some(value) => break value,
+            .None => continue,
+        }
+    }
+}
+
+fn serve_http(mut app: App, port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, port), std.sys.ListenOptions {})?
+    let nonblock_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !nonblock_ok {
+        std.sys.Net.close_quiet(move listener)
+        fail std.sys.io(std.sys.IoKind.Invalid, "socket")
+    }
+    let raw_listener = std.os.into_raw(move listener)
+    let poll = std.sys.Poll.open()?
+    let watched = watch_token(mut poll, raw_listener, LISTENER_TOKEN, std.sys.Interest.of(.Readable))
+    if !watched {
+        std.sys.Poll.close(mut poll) ?? ()
+        close_fd(raw_listener)
+        fail std.sys.io(std.sys.IoKind.Invalid, "listener")
+    }
+    let conns: Map<i32, Conn> = Map.new()
+    let stopped = serve_loop(mut app, mut poll, mut conns, raw_listener)
+    std.sys.Poll.close(mut poll) ?? ()
+    close_fd(raw_listener)
+    fail stopped
+}

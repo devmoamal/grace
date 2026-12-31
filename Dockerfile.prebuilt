@@ -1,0 +1,34 @@
+# Grace — runtime image from locally built artifacts (fast path for hosts that
+# cannot run the x86-64-v3 Blood compiler in Docker).
+#
+# Build the artifacts first:  scripts/build-all.sh
+# Then:                       docker build -f Dockerfile.prebuilt -t grace .
+FROM ubuntu:24.04
+
+LABEL org.opencontainers.image.title="Grace" \
+      org.opencontainers.image.description="Private remote desktop — Blood server, React UI, native desktop agents" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.source="https://github.com/devmoamal/grace"
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && (getent group 1000 >/dev/null || groupadd --gid 1000 grace) \
+    && (getent passwd 1000 >/dev/null || useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin grace)
+
+WORKDIR /app
+COPY --chown=1000:1000 server/build/grace-server /app/grace-server
+COPY --chown=1000:1000 ui/dist /app/ui/dist
+RUN chmod 755 /app/grace-server && chmod -R a+rX /app/ui \
+    && mkdir -p /data && chown -R 1000:1000 /data && chmod 700 /data
+
+USER 1000:1000
+ENV GRACE_DATA_DIR=/data \
+    GRACE_UI_DIR=/app/ui/dist \
+    PORT=8080
+EXPOSE 8080
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/api/health >/dev/null || exit 1
+
+ENTRYPOINT ["/app/grace-server"]

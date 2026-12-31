@@ -1,0 +1,12 @@
+**/node_modules
+**/.blood
+**/.git
+desktop
+tests
+scripts
+.github
+.env
+.env.*
+*.log
+*.md
+!README.md

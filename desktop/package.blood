@@ -1,0 +1,10 @@
+Package {
+    name: "grace_desktop"
+    entry: "agent.main"
+    ffi: Ffi {
+        symbols: ["grace_capture_jpeg", "grace_last_size", "grace_screen_size", "grace_mouse", "grace_key"]
+        linux: Link { c_sources: ["platform/linux.c"], libs: ["X11", "Xtst", "jpeg"] }
+        macos: Link { c_sources: ["platform/macos.c"], frameworks: ["ApplicationServices", "CoreGraphics", "ImageIO", "CoreFoundation"] }
+        windows: Link { c_sources: ["platform/windows.c"], libs: ["user32", "gdi32", "ole32", "windowscodecs", "uuid"] }
+    }
+}

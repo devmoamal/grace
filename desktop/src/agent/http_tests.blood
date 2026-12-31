@@ -1,0 +1,297 @@
+namespace agent
+
+priv fn http_test_url_err(url: str) -> str {
+    match (try parse_http_url(url)).err() {
+        .Some(e) => e.message.clone(),
+        .None => "",
+    }
+}
+
+priv fn http_test_resp_err(data: [u8]) -> str {
+    match (try parse_response(data)).err() {
+        .Some(e) => e.message.clone(),
+        .None => "",
+    }
+}
+
+test "trim_base_url strips whitespace and trailing slashes" {
+    assert trim_base_url("http://host:8787/") == "http://host:8787"
+    assert trim_base_url("  http://host:8787///  ") == "http://host:8787"
+    assert trim_base_url("http://host:8787") == "http://host:8787"
+}
+
+test "parse_http_url handles host, port and base path" {
+    let a = parse_http_url("http://127.0.0.1:8787")?
+    assert a.host == "127.0.0.1"
+    assert a.port == 8787
+    assert a.base_path == ""
+
+    let b = parse_http_url("http://example.com")?
+    assert b.host == "example.com"
+    assert b.port == 80
+    assert b.base_path == ""
+
+    let c = parse_http_url("HTTP://Example.COM/grace/")?
+    assert c.host == "Example.COM"
+    assert c.port == 80
+    assert c.base_path == "/grace"
+
+    let d = parse_http_url("http://example.com:8080/")?
+    assert d.port == 8080
+    assert d.base_path == ""
+
+    let e = parse_http_url("http://[::1]:9000/api")?
+    assert e.host == "::1"
+    assert e.port == 9000
+    assert e.base_path == "/api"
+
+    let f = parse_http_url("http://[fe80::1]")?
+    assert f.host == "fe80::1"
+    assert f.port == 80
+}
+
+test "parse_http_url rejects https with proxy guidance" {
+    let msg = http_test_url_err("https://grace.example.com")
+    assert msg.contains("https")
+    assert msg.contains("reverse proxy")
+}
+
+test "parse_http_url rejects malformed URLs" {
+    assert http_test_url_err("ftp://host").contains("http://")
+    assert http_test_url_err("host:8787").contains("http://")
+    assert http_test_url_err("http://").contains("host")
+    assert http_test_url_err("http:///path").contains("host")
+    assert http_test_url_err("http://host:abc").contains("port")
+    assert http_test_url_err("http://host:0").contains("out of range")
+    assert http_test_url_err("http://host:70000").contains("out of range")
+    assert http_test_url_err("http://[::1").contains("IPv6")
+    assert http_test_url_err("http://[::1]x").contains("IPv6")
+}
+
+test "parse_http_url rejects whitespace, control characters and header injection" {
+    // Spaces inside the authority or path (leading/trailing whitespace is trimmed first).
+    assert http_test_url_err("http://ho st:8787").contains("ASCII")
+    assert http_test_url_err("http://host:8787/api agent").contains("ASCII")
+    assert http_test_url_err("http://host\t:8787").contains("ASCII")
+    // CR/LF cannot smuggle a second request line or a header.
+    assert http_test_url_err("http://host:8787/a\r\nX-Evil: 1").contains("ASCII")
+    assert http_test_url_err("http://host\r\nX-Evil: 1:8787").contains("ASCII")
+    // Other control characters and non-ASCII bytes are refused too.
+    assert http_test_url_err("http://host:8787/\x01").contains("ASCII")
+    assert http_test_url_err("http://host:8787/\x7f").contains("ASCII")
+    assert http_test_url_err("http://hôst:8787").contains("ASCII")
+    // Hosts are restricted to hostname/IPv4/IPv6 characters, so userinfo and delimiters fail.
+    assert http_test_url_err("http://user@host:8787").contains("host")
+    assert http_test_url_err("http://ho\"st:8787").contains("host")
+    assert http_test_url_err("http://host?x=1:8787").contains("host")
+    assert http_test_url_err("http://host#frag").contains("host")
+    assert http_test_url_err("http://[::1%25eth0]").contains("host")
+    // Valid trimmed URLs with query-like paths and IPv6 still parse.
+    let q = parse_http_url("  http://host:8787/api?x=1&y=2  ")?
+    assert q.host == "host"
+    assert q.base_path == "/api?x=1&y=2"
+}
+
+test "URL path joining and Host headers" {
+    assert join_url_path("", "/api/agent/frame") == "/api/agent/frame"
+    assert join_url_path("/grace", "/api/agent/frame") == "/grace/api/agent/frame"
+    let plain = parse_http_url("http://example.com")?
+    assert host_header(plain) == "example.com"
+    let port = parse_http_url("http://example.com:8787")?
+    assert host_header(port) == "example.com:8787"
+    let six = parse_http_url("http://[::1]:9000")?
+    assert host_header(six) == "[::1]:9000"
+    let six80 = parse_http_url("http://[::1]")?
+    assert host_header(six80) == "[::1]"
+    let sixPath = parse_http_url("http://[2001:db8::1]:80/grace")?
+    assert host_header(sixPath) == "[2001:db8::1]"
+    let sixPort = parse_http_url("http://[2001:db8::1]:443/grace")?
+    assert host_header(sixPort) == "[2001:db8::1]:443"
+}
+
+test "retryable_io recognizes would-block and interrupted calls" {
+    assert retryable_io(std.sys.IoError { kind: .WouldBlock, path: "sock" }) == true
+    assert retryable_io(std.sys.IoError { kind: .Other { code: std.os.EINTR }, path: "sock" }) == true
+    assert retryable_io(std.sys.IoError { kind: .Other { code: std.os.EPIPE }, path: "sock" }) == false
+    assert retryable_io(std.sys.IoError { kind: .TimedOut, path: "sock" }) == false
+    assert retryable_io(std.sys.IoError { kind: .BrokenPipe, path: "sock" }) == false
+}
+
+test "header value validation" {
+    assert valid_header_value("abcDEF0123-_.") == true
+    assert valid_header_value("") == false
+    assert valid_header_value("a b") == false
+    assert valid_header_value("a\r\nX-Evil: 1") == false
+    assert valid_header_value("tab\there") == false
+}
+
+test "ASCII case-insensitive helpers" {
+    assert starts_with_ascii_ci("HTTP://x", "http://") == true
+    assert starts_with_ascii_ci("https://x", "http://") == false
+    assert starts_with_ascii_ci("http", "http://") == false
+    assert ascii_eq_ci("Content-Length", "content-length") == true
+    assert ascii_eq_ci("content-length", "content-lengths") == false
+    assert ascii_eq_ci("Gzip", "GZIP") == true
+    assert contains_ascii_ci("gzip, Chunked", "chunked") == true
+    assert contains_ascii_ci("identity", "chunked") == false
+    assert contains_ascii_ci("abc", "abcd") == false
+    assert contains_ascii_ci("abc", "") == true
+}
+
+test "find_header_end locates the blank line" {
+    let data = b"HTTP/1.1 200 OK\r\nA: b\r\n\r\nbody"
+    match find_header_end(data) {
+        .Some(at) => assert at == 25,
+        .None => assert false,
+    }
+    assert find_header_end(b"HTTP/1.1 200 OK\r\nA: b\r\n").is_none()
+    assert find_header_end(b"").is_none()
+}
+
+test "parse_head reads status and framing headers" {
+    let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: application/json\r\n\r\nhello"
+    match parse_head(ok) {
+        .Some(h) => {
+            assert h.status == 200
+            assert h.chunked == false
+            match h.content_length {
+                .Some(n) => assert n == 5,
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    let chunked = b"HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: chunked\r\n\r\n"
+    match parse_head(chunked) {
+        .Some(h) => {
+            assert h.status == 401
+            assert h.chunked == true
+            assert h.content_length.is_none()
+        },
+        .None => assert false,
+    }
+    let lower = b"HTTP/1.0 204 No Content\r\ncontent-length: 0\r\n\r\n"
+    match parse_head(lower) {
+        .Some(h) => {
+            assert h.status == 204
+            match h.content_length {
+                .Some(n) => assert n == 0,
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    assert parse_head(b"garbage\r\n\r\n").is_none()
+    assert parse_head(b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n").is_none()
+    assert parse_head(b"HTTP/1.1 200 OK\r\n").is_none()
+}
+
+test "chunk size parsing" {
+    match parse_chunk_size(b"1a") {
+        .Some(n) => assert n == 26,
+        .None => assert false,
+    }
+    match parse_chunk_size(b"1A") {
+        .Some(n) => assert n == 26,
+        .None => assert false,
+    }
+    match parse_chunk_size(b"0") {
+        .Some(n) => assert n == 0,
+        .None => assert false,
+    }
+    match parse_chunk_size(b"4;ext=1") {
+        .Some(n) => assert n == 4,
+        .None => assert false,
+    }
+    assert parse_chunk_size(b"").is_none()
+    assert parse_chunk_size(b"zz").is_none()
+    assert parse_chunk_size(b"11111111111111111").is_none()
+}
+
+test "decode_chunked handles complete and partial bodies" {
+    let full = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    match decode_chunked(full) {
+        .Some(body) => assert std.bytes.to_str(body)? == "hello world",
+        .None => assert false,
+    }
+    let ext = b"4;foo=bar\r\nWiki\r\n0\r\n\r\n"
+    match decode_chunked(ext) {
+        .Some(body) => assert std.bytes.to_str(body)? == "Wiki",
+        .None => assert false,
+    }
+    let upper = b"A\r\n0123456789\r\n0\r\n\r\n"
+    match decode_chunked(upper) {
+        .Some(body) => assert std.bytes.to_str(body)? == "0123456789",
+        .None => assert false,
+    }
+    let empty = b"0\r\n\r\n"
+    match decode_chunked(empty) {
+        .Some(body) => assert body.len() == 0,
+        .None => assert false,
+    }
+    assert decode_chunked(b"5\r\nhel").is_none()
+    assert decode_chunked(b"5\r\nhelloXX").is_none()
+    assert decode_chunked(b"zz\r\nhello\r\n0\r\n\r\n").is_none()
+    assert decode_chunked(b"0\r\n").is_none()
+    assert decode_chunked(b"").is_none()
+}
+
+test "response_complete follows Content-Length and chunked framing" {
+    let content = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+    assert response_complete(content) == true
+    assert response_complete(content[..content.len() - 1]) == false
+    let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    assert response_complete(chunked) == true
+    assert response_complete(chunked[..chunked.len() - 2]) == false
+    assert response_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n") == false
+    assert response_complete(b"HTTP/1.1 200") == false
+    let eof_framed = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello"
+    assert response_complete(eof_framed) == false
+}
+
+test "parse_response decodes bodies" {
+    let fixed = parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")?
+    assert fixed.status == 200
+    assert std.bytes.to_str(fixed.body)? == "{}"
+
+    let chunked = parse_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")?
+    assert chunked.status == 200
+    assert std.bytes.to_str(chunked.body)? == "hello world"
+
+    let eof = parse_response(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\nmissing")?
+    assert eof.status == 404
+    assert std.bytes.to_str(eof.body)? == "missing"
+
+    let empty = parse_response(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")?
+    assert empty.status == 204
+    assert empty.body.len() == 0
+
+    let extra = parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}ignored")?
+    assert std.bytes.to_str(extra.body)? == "{}"
+}
+
+test "parse_response reports truncation and garbage" {
+    assert http_test_resp_err(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi").contains("truncated")
+    assert http_test_resp_err(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n").contains("truncated")
+    assert http_test_resp_err(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel").contains("chunked")
+    assert http_test_resp_err(b"nonsense").contains("complete")
+    assert http_test_resp_err(b"garbage\r\n\r\n").contains("malformed")
+}
+
+test "build_request writes request line, headers and body" {
+    let req = build_request("example.com:8787", "POST", "/api/agent/frame", ["Content-Type: image/jpeg", "X-Test: 1"], b"abc")
+    let text = req.to_str()?
+    assert text.starts_with("POST /api/agent/frame HTTP/1.1\r\n")
+    assert text.contains("Host: example.com:8787\r\n")
+    assert text.contains("User-Agent: grace-agent/1.0.0\r\n")
+    assert text.contains("Content-Type: image/jpeg\r\n")
+    assert text.contains("X-Test: 1\r\n")
+    assert text.contains("Content-Length: 3\r\n")
+    assert text.contains("Connection: close\r\n\r\n")
+    assert text.ends_with("\r\n\r\nabc")
+
+    let empty = build_request("example.com", "POST", "/api/agent/frame", [], b"")
+    let empty_text = empty.to_str()?
+    assert empty_text.contains("Content-Length: 0\r\n")
+    assert empty_text.ends_with("\r\n\r\n")
+}

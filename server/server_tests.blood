@@ -1,0 +1,318 @@
+namespace server
+
+fn test_app() -> App {
+    App {
+        data_path: ""
+        data_dir: ""
+        ui_dir: "ui/dist"
+        secure_cookie: false
+        p: empty_state()
+        frames: []
+        queues: []
+        attempts: []
+        allowed_origins: []
+    }
+}
+
+fn base_req(method: str, path: str) -> HttpReq {
+    HttpReq {
+        method: method.clone()
+        path: path.clone()
+        query: ""
+        content_type: "application/json"
+        authorization: ""
+        cookie: ""
+        csrf: ""
+        forwarded_proto: ""
+        h_width: ""
+        h_height: ""
+        h_origin: ""
+        h_host: "localhost"
+    }
+}
+
+fn body_text(resp: Resp) -> str {
+    try {
+        resp.body.to_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+fn json_field_str(body: [u8], key: str) -> str {
+    let c = std.json.Cursor.new(body)
+    try {
+        c.str_or(key, "")?
+    } catch {
+        std.json.Bad { .. } => "",
+    }
+}
+
+fn json_nested_str(body: [u8], outer: str, key: str) -> str {
+    let c = std.json.Cursor.new(body)
+    try {
+        let inner = c.field(outer)?
+        inner.str_or(key, "")?
+    } catch {
+        std.json.Bad { .. } => "",
+    }
+}
+
+fn first_cookie_value(resp: Resp) -> str {
+    let sc: str = resp.set_cookie.clone()
+    let semi = std.text.find_byte_in(sc, 0u64, sc.len(), 59u8)
+    let pair = if semi < sc.len() { sc[0u64..semi].clone() } else { sc.clone() }
+    let eq = std.text.find_byte_in(pair, 0u64, pair.len(), 61u8)
+    if eq < pair.len() {
+        pair[eq + 1u64..pair.len()].clone()
+    } else {
+        ""
+    }
+}
+
+fn post_json(mut app: App, path: str, json: str) -> Resp needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let req = base_req("POST", path)
+    let payload = std.bytes.of_str(json)
+    handle_request(mut app, req, payload.view_of())
+}
+
+fn post_auth(mut app: App, path: str, json: str, cookie: str, csrf: str) -> Resp needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let req = base_req("POST", path)
+    req.cookie = "grace_session=".clone()
+    req.cookie.push(cookie)
+    req.csrf = csrf.clone()
+    let payload = std.bytes.of_str(json)
+    handle_request(mut app, req, payload.view_of())
+}
+
+fn test_get(mut app: App, full: str, cookie: str) -> Resp needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let q = std.text.find_byte_in(full, 0u64, full.len(), 63u8)
+    let path: str = if q < full.len() { full[0u64..q].clone() } else { full.clone() }
+    let query: str = if q < full.len() { full[q + 1u64..full.len()].clone() } else { "" }
+    let req = base_req("GET", path)
+    req.query = query
+    req.cookie = "grace_session=".clone()
+    req.cookie.push(cookie)
+    let empty = std.bytes.Bytes.new()
+    handle_request(mut app, req, empty.view_of())
+}
+
+fn test_get_frame(mut app: App, full: str, cookie: str) -> Resp needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let q = std.text.find_byte_in(full, 0u64, full.len(), 63u8)
+    let path: str = if q < full.len() { full[0u64..q].clone() } else { full.clone() }
+    let query: str = if q < full.len() { full[q + 1u64..full.len()].clone() } else { "" }
+    let req = base_req("GET", path)
+    req.query = query
+    req.cookie = "grace_session=".clone()
+    req.cookie.push(cookie)
+    let empty = std.bytes.Bytes.new()
+    handle_request(mut app, req, empty.view_of())
+}
+
+test "validation and normalization" {
+    assert valid_username("alice")
+    assert valid_username("a_b-c9")
+    assert !valid_username("Alice")
+    assert !valid_username("9alice")
+    assert !valid_username("ab")
+    assert valid_password("Correct-Horse-9!")
+    assert !valid_password("short")
+    assert !valid_password("alllowercase1")
+    assert !valid_password("passwordpassword")
+    assert valid_os("linux") && valid_os("macos") && valid_os("windows") && !valid_os("plan9")
+    assert normalize_code(" ab-cd efgh ") == "ABCDEFGH"
+    assert normalize_code("abcd-efgh-ijkl-mnop") == "ABCDEFGHIJKLMNOP"
+    assert clean_label("  My\tLaptop\n ", 48u64) == "MyLaptop"
+    assert clean_label("abcdef", 3u64) == "abc"
+}
+
+test "password hashing round trip" {
+    provide { std.sys.Host } {
+        let h = hash_password("Correct-Horse-9!")?
+        assert h.starts_with("argon2id$$v=19$$m=19456,t=2,p=1$$")
+        assert verify_password("Correct-Horse-9!", h)
+        assert !verify_password("Wrong-Horse-9!", h)
+        assert !verify_password("Correct-Horse-9!", "garbage")
+    }
+}
+
+test "single login and csrf flow" {
+    provide { std.sys.Host } {
+        let app = test_app()
+        // weak password rejected
+        let r0 = post_json(mut app, "/api/auth/register", "{\"username\":\"alice\",\"password\":\"short\"}")
+        assert r0.status == 400u16
+        // bootstrap admin created (the only local login)
+        let r1 = post_json(mut app, "/api/auth/register", "{\"username\":\"alice\",\"password\":\"Correct-Horse-9!\"}")
+        assert r1.status == 201u16
+        assert app.p.users.len() == 1u64 && app.p.users[0].role == "admin"
+        let tok1 = first_cookie_value(r1)
+        let csrf1 = json_field_str(r1.body.view_of(), "csrf")
+        assert tok1.len() == 64u64 && csrf1.len() == 48u64
+        // registration is closed after the single admin exists
+        let r2 = post_json(mut app, "/api/auth/register", "{\"username\":\"bob\",\"password\":\"Another-Good-9!\"}")
+        assert r2.status == 403u16
+        // invites are disabled in single-login mode
+        let ri = post_auth(mut app, "/api/admin/invites", "{\"expiresInHours\":24}", tok1, csrf1)
+        assert ri.status == 403u16
+        // status reports closed registration in local mode
+        let rs = test_get(mut app, "/api/status", "")
+        let stext = body_text(rs)
+        assert stext.contains("\"registration\":\"closed\"")
+        // me
+        let rm = test_get(mut app, "/api/auth/me", tok1)
+        assert rm.status == 200u16
+        assert body_text(rm).contains("\"username\":\"alice\"")
+        // wrong password
+        let rb = post_json(mut app, "/api/auth/login", "{\"username\":\"alice\",\"password\":\"Wrong-Horse-9!\"}")
+        assert rb.status == 401u16
+        // correct login
+        let rl = post_json(mut app, "/api/auth/login", "{\"username\":\"alice\",\"password\":\"Correct-Horse-9!\"}")
+        assert rl.status == 200u16
+        let tok2 = first_cookie_value(rl)
+        let csrf2 = json_field_str(rl.body.view_of(), "csrf")
+        assert tok2 != tok1 && csrf2.len() == 48u64
+        // logout requires csrf
+        let rbad = post_auth(mut app, "/api/auth/logout", "", tok2, "wrong")
+        assert rbad.status == 403u16
+        let rlo = post_auth(mut app, "/api/auth/logout", "", tok2, csrf2)
+        assert rlo.status == 200u16
+        let rme2 = test_get(mut app, "/api/auth/me", tok2)
+        assert rme2.status == 401u16
+    }
+}
+
+test "device pairing frame and input flow" {
+    provide { std.sys.Host } {
+        let app = test_app()
+        let r1 = post_json(mut app, "/api/auth/register", "{\"username\":\"alice\",\"password\":\"Correct-Horse-9!\"}")
+        let tok = first_cookie_value(r1)
+        let csrf = json_field_str(r1.body.view_of(), "csrf")
+        let rp = post_auth(mut app, "/api/devices/pairing", "", tok, csrf)
+        assert rp.status == 201u16
+        let code = json_field_str(rp.body.view_of(), "code")
+        assert code.len() == 9u64
+        // pair agent
+        let pair_body = "{\"code\":\"${code}\",\"name\":\"Test Laptop\",\"os\":\"linux\",\"version\":\"1.0.0\"}"
+        let payload = std.bytes.of_str(pair_body)
+        let preq = base_req("POST", "/api/agent/pair")
+        let rpair = handle_request(mut app, preq, payload.view_of())
+        assert rpair.status == 200u16
+        let agent_token = json_field_str(rpair.body.view_of(), "token")
+        let device_id = json_field_str(rpair.body.view_of(), "deviceId")
+        assert agent_token.len() == 64u64 && device_id.len() == 24u64
+        // reuse pairing code fails
+        let payload2 = std.bytes.of_str(pair_body)
+        let preq2 = base_req("POST", "/api/agent/pair")
+        let rpair2 = handle_request(mut app, preq2, payload2.view_of())
+        assert rpair2.status == 401u16
+        // list devices
+        let rl = test_get(mut app, "/api/devices", tok)
+        assert rl.status == 200u16
+        let list_text = body_text(rl)
+        assert list_text.contains("\"name\":\"Test Laptop\"")
+        assert list_text.contains("\"online\":true")
+        assert list_text.contains(device_id)
+        // agent posts a frame
+        let jpeg = std.bytes.Bytes.new()
+        jpeg.push_byte(255u8)
+        jpeg.push_byte(216u8)
+        jpeg.push_byte(255u8)
+        jpeg.push_byte(217u8)
+        let freq = base_req("POST", "/api/agent/frame")
+        freq.authorization = "Bearer ".clone()
+        freq.authorization.push(agent_token)
+        freq.h_width = "640".clone()
+        freq.h_height = "360".clone()
+        let rframe = handle_request(mut app, freq, jpeg.view_of())
+        assert rframe.status == 200u16
+        assert body_text(rframe).contains("\"seq\":1")
+        // browser fetches frame
+        let path = "/api/devices/${device_id}/frame?after=0"
+        let rgf = test_get_frame(mut app, path, tok)
+        assert rgf.status == 200u16
+        assert rgf.body.len() == 4u64 && rgf.body.byte(0) == 255u8
+        assert rgf.extra.len() == 3u64
+        let path2 = "/api/devices/${device_id}/frame?after=1"
+        let rgf2 = test_get_frame(mut app, path2, tok)
+        assert rgf2.status == 204u16
+        // input requires csrf
+        let input_body = "{\"events\":[{\"t\":0,\"a\":1,\"x\":120,\"y\":80,\"b\":0,\"d\":0},{\"t\":1,\"a\":0,\"c\":65}]}"
+        let ipath = "/api/devices/${device_id}/input"
+        let rbad = post_auth(mut app, ipath, input_body, tok, "nope")
+        assert rbad.status == 403u16
+        let rin = post_auth(mut app, ipath, input_body, tok, csrf)
+        assert rin.status == 200u16
+        assert body_text(rin).contains("\"queued\":2")
+        // heartbeat drains commands
+        let hb = std.bytes.Bytes.new()
+        let freq2 = base_req("POST", "/api/agent/frame")
+        freq2.authorization = "Bearer ".clone()
+        freq2.authorization.push(agent_token)
+        let rframe2 = handle_request(mut app, freq2, hb.view_of())
+        let ft = body_text(rframe2)
+        assert rframe2.status == 200u16
+        assert ft.contains("\"x\":120") && ft.contains("\"c\":65") && ft.contains("\"t\":1")
+        // queue drained
+        let freq3 = base_req("POST", "/api/agent/frame")
+        freq3.authorization = "Bearer ".clone()
+        freq3.authorization.push(agent_token)
+        let rframe3 = handle_request(mut app, freq3, hb.view_of())
+        assert body_text(rframe3).contains("\"commands\":[]")
+        // delete device
+        let dpath = "/api/devices/${device_id}"
+        let dreq = base_req("DELETE", dpath)
+        dreq.cookie = "grace_session=".clone()
+        dreq.cookie.push(tok)
+        dreq.csrf = csrf.clone()
+        let empty = std.bytes.Bytes.new()
+        let rdel = handle_request(mut app, dreq, empty.view_of())
+        assert rdel.status == 200u16
+        let rgf3 = test_get_frame(mut app, path, tok)
+        assert rgf3.status == 404u16
+        // audit log includes actions
+        let ra = test_get(mut app, "/api/admin/audit?limit=50", tok)
+        assert ra.status == 200u16
+        let at = body_text(ra)
+        assert at.contains("device.paired") && at.contains("auth.register")
+    }
+}
+
+test "rate limiter blocks after five failures" {
+    provide { std.sys.Host } {
+        let app = test_app()
+        let _ = post_json(mut app, "/api/auth/register", "{\"username\":\"alice\",\"password\":\"Correct-Horse-9!\"}")
+        let key = "login:"
+        key.push("alice")
+        let now = now_secs()
+        for i in 0..5u64 {
+            record_failure(mut app, key, 900i64, 5u64, now)
+        }
+        assert attempt_blocked(app, key, now)
+        let r = post_json(mut app, "/api/auth/login", "{\"username\":\"alice\",\"password\":\"Wrong-Horse-9!\"}")
+        assert r.status == 429u16
+        clear_failures(mut app, key)
+        assert !attempt_blocked(app, key, now)
+    }
+}
+
+test "json escaping and events validation" {
+    let b = std.bytes.Bytes.new()
+    json_escape(mut b, "a\"b\\c\n")
+    assert b.to_str()? == "\"a\\\"b\\\\c\\n\""
+    let good = std.bytes.of_str("{\"events\":[{\"t\":0,\"a\":0,\"x\":1,\"y\":2,\"b\":0,\"d\":0}]}")
+    let parsed = parse_events(good.view_of())
+    assert parsed.is_some()
+    let bad = std.bytes.of_str("{\"events\":[{\"t\":0,\"a\":3,\"x\":1,\"y\":2}]}")
+    assert parse_events(bad.view_of()).is_none()
+    let many = "{\"events\":["
+    for i in 0..65u64 {
+        if i > 0u64 {
+            many.push(",")
+        }
+        many.push("{\"t\":1,\"a\":0,\"c\":65}")
+    }
+    many.push("]}")
+    let too_many = std.bytes.of_str(many)
+    assert parse_events(too_many.view_of()).is_none()
+}

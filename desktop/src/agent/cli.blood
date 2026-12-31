@@ -1,0 +1,307 @@
+/// Command-line parsing for `grace-agent`. Pure: takes the argument list (without the program
+/// name, as `std.os.args()` returns it) and never touches the environment or the filesystem.
+namespace agent
+
+pub const DEFAULT_MAX_WIDTH: u64 = 1280
+pub const DEFAULT_QUALITY: u64 = 70
+pub const DEFAULT_FPS: u64 = 8
+pub const MIN_FPS: u64 = 1
+pub const MAX_FPS: u64 = 30
+pub const MIN_QUALITY: u64 = 1
+pub const MAX_QUALITY: u64 = 100
+pub const MIN_MAX_WIDTH: u64 = 16
+pub const MAX_MAX_WIDTH: u64 = 16384
+
+/// A command-line usage error. `message` is printed after `grace-agent: `.
+pub struct CliError {
+    pub message: str
+}
+
+/// Options for `grace-agent pair`.
+pub struct PairOptions {
+    pub server: str
+    pub code: str
+    pub name: str
+}
+
+/// Options for `grace-agent run`. Missing server/token fall back to the saved config.
+pub struct RunOptions {
+    pub server: Option<str>
+    pub token: Option<str>
+    pub name: Option<str>
+    pub max_width: u64
+    pub quality: u64
+    pub fps: u64
+}
+
+pub enum Action {
+    Pair(PairOptions)
+    Run(RunOptions)
+    Status
+    Help
+    Version
+}
+
+/// Parses the arguments that follow the program name.
+pub fn parse_args(args: [str]) -> Action fails { CliError } {
+    if args.len() == 0 {
+        return .Help
+    }
+    let cmd = args[0]
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        return .Help
+    }
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        return .Version
+    }
+    if cmd == "pair" {
+        for i in 1..args.len() {
+            if args[i] == "--help" || args[i] == "-h" {
+                return .Help
+            }
+        }
+        return .Pair(parse_pair(args)?)
+    }
+    if cmd == "run" {
+        for i in 1..args.len() {
+            if args[i] == "--help" || args[i] == "-h" {
+                return .Help
+            }
+        }
+        return .Run(parse_run(args)?)
+    }
+    if cmd == "status" {
+        if args.len() > 1 {
+            if args[1] == "--help" || args[1] == "-h" {
+                return .Help
+            }
+            fail CliError { message: "unexpected argument for status: '${args[1]}'" }
+        }
+        return .Status
+    }
+    fail CliError { message: "unknown command '$cmd' (expected pair, run, or status)" }
+}
+
+/// Uppercases ASCII letters and drops dashes and whitespace from a pairing code, so
+/// `abcd-efgh`, `ABCD EFGH` and `ABCDEFGH` all normalize to `ABCDEFGH`.
+pub fn normalize_code(code: str) -> str fails { CliError } {
+    let out = std.bytes.Bytes.with_capacity(code.len())
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        if b == '-' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            // skip separators
+        } else if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail CliError { message: "pairing code is not valid UTF-8" },
+    }
+}
+
+/// Whether `c` is an allowed normalized pairing-code character (ASCII letter or digit).
+pub fn is_code_char(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+/// Usage text printed by `--help`, no arguments, and usage errors.
+pub fn usage() -> str {
+    """
+grace-agent - Grace native desktop agent (v1.0.0)
+
+Usage:
+  grace-agent pair --server URL --code CODE [--name NAME]
+  grace-agent run [--server URL] [--token TOKEN] [--name NAME]
+                  [--max-width N] [--quality N] [--fps N]
+  grace-agent status
+  grace-agent --help | --version
+
+Commands:
+  pair     Pair this computer with a Grace server using a one-time code.
+  run      Capture the primary display and stream frames/input until stopped.
+  status   Show the saved configuration (never prints the token).
+
+Options:
+  --server URL     Grace server URL, e.g. http://192.168.1.10:8787
+  --code CODE      One-time pairing code (dashes, spaces and case ignored).
+  --name NAME      Computer name shown in the Grace UI (default: My Computer).
+  --token TOKEN    Device token (default: the token saved by 'pair').
+  --max-width N    Scale captured frames to at most N pixels wide
+                   (default 1280, clamped 16-16384).
+  --quality N      JPEG quality 1-100 (default 70, clamped 1-100).
+  --fps N          Frames per second 1-30 (default 8, clamped 1-30).
+  -h, --help       Show this help and exit.
+  -V, --version    Show the version and exit.
+
+Config:
+  $$XDG_CONFIG_HOME/grace-agent/config.json, or ~/.config/grace-agent/config.json
+  when XDG_CONFIG_HOME is unset or empty. On Windows: %APPDATA%\\grace-agent\\config.json.
+
+Network:
+  This build speaks plain HTTP/1.1. If the server is published over HTTPS, pass the
+  internal http:// address: TLS is expected to terminate at the reverse proxy.
+
+Exit codes: 0 success, 1 runtime or network failure, 2 usage error.
+"""
+}
+
+priv fn parse_pair(args: [str]) -> PairOptions fails { CliError } {
+    let server: Option<str> = .None
+    let code: Option<str> = .None
+    let name: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if !arg.starts_with("--") {
+            fail CliError { message: "unexpected argument for pair: '$arg'" }
+        }
+        let flag = split_flag(arg)
+        let key = flag.0
+        let value: str = ""
+        match flag.1 {
+            .Some(v) => {
+                value = v
+                i += 1
+            },
+            .None => {
+                if i + 1 >= args.len() {
+                    fail CliError { message: "option --$key requires a value" }
+                }
+                value = args[i + 1].clone()
+                i += 2
+            },
+        }
+        if key == "server" {
+            server = .Some(value)
+        } else if key == "code" {
+            code = .Some(value)
+        } else if key == "name" {
+            name = .Some(value)
+        } else {
+            fail CliError { message: "unknown option '--$key' for pair" }
+        }
+    }
+    let raw_server = require_value(server, "--server URL")?
+    let raw_code = require_value(code, "--code CODE")?
+    let norm = normalize_code(raw_code)?
+    if norm.len() == 0 {
+        fail CliError { message: "pairing code is empty" }
+    }
+    for j in 0..norm.len() {
+        if !is_code_char(norm.byte(j)) {
+            fail CliError { message: "pairing code may contain only letters, digits, dashes and spaces" }
+        }
+    }
+    let chosen_name = match name {
+        .Some(v) => if v.len() == 0 { DEFAULT_NAME } else { v },
+        .None => DEFAULT_NAME,
+    }
+    PairOptions { server: raw_server.trim().clone(), code: norm, name: chosen_name }
+}
+
+priv fn parse_run(args: [str]) -> RunOptions fails { CliError } {
+    let server: Option<str> = .None
+    let token: Option<str> = .None
+    let name: Option<str> = .None
+    let max_width: u64 = DEFAULT_MAX_WIDTH
+    let quality: u64 = DEFAULT_QUALITY
+    let fps: u64 = DEFAULT_FPS
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if !arg.starts_with("--") {
+            fail CliError { message: "unexpected argument for run: '$arg'" }
+        }
+        let flag = split_flag(arg)
+        let key = flag.0
+        let value: str = ""
+        match flag.1 {
+            .Some(v) => {
+                value = v
+                i += 1
+            },
+            .None => {
+                if i + 1 >= args.len() {
+                    fail CliError { message: "option --$key requires a value" }
+                }
+                value = args[i + 1].clone()
+                i += 2
+            },
+        }
+        if key == "server" {
+            server = .Some(value)
+        } else if key == "token" {
+            token = .Some(value)
+        } else if key == "name" {
+            name = .Some(value)
+        } else if key == "max-width" {
+            max_width = clamp_u64(parse_number("max-width", value)?, MIN_MAX_WIDTH, MAX_MAX_WIDTH)
+        } else if key == "quality" {
+            quality = clamp_u64(parse_number("quality", value)?, MIN_QUALITY, MAX_QUALITY)
+        } else if key == "fps" {
+            fps = clamp_u64(parse_number("fps", value)?, MIN_FPS, MAX_FPS)
+        } else {
+            fail CliError { message: "unknown option '--$key' for run" }
+        }
+    }
+    RunOptions { server: server, token: token, name: name, max_width: max_width, quality: quality, fps: fps }
+}
+
+/// Splits `--key=value` or `--key` into the key and an optional inline value.
+priv fn split_flag(arg: str) -> (str, Option<str>) {
+    let body = arg[2..]
+    let at = try {
+        body.find("=")?
+    } catch {
+        std.NotFound { .. } => body.len(),
+    }
+    let key = body[..at].clone()
+    let value: Option<str> = if at < body.len() { .Some(body[at + 1..].clone()) } else { .None }
+    (key, value)
+}
+
+priv fn require_value(opt: Option<str>, what: str) -> str fails { CliError } {
+    match opt {
+        .Some(v) => {
+            if is_blank(v) {
+                fail CliError { message: "missing $what" }
+            }
+            v.clone()
+        },
+        .None => fail CliError { message: "missing $what" },
+    }
+}
+
+/// True when `s` is empty or only ASCII whitespace.
+pub fn is_blank(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_number(key: str, value: str) -> u64 fails { CliError } {
+    try {
+        let trimmed = value.trim()
+        std.num.parse_u64(trimmed)?
+    } catch {
+        _ => fail CliError { message: "option --$key expects a non-negative whole number, got '$value'" },
+    }
+}
+
+priv fn clamp_u64(value: u64, lo: u64, hi: u64) -> u64 {
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}

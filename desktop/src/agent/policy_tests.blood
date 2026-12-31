@@ -1,0 +1,80 @@
+namespace agent
+
+test "413 shrink lowers quality before width" {
+    match shrink_after_413(1280, 70) {
+        .Some(v) => {
+            assert v.0 == 1280
+            assert v.1 == 55
+        },
+        .None => assert false,
+    }
+    match shrink_after_413(1280, 55) {
+        .Some(v) => {
+            assert v.0 == 1280
+            assert v.1 == 40
+        },
+        .None => assert false,
+    }
+    match shrink_after_413(1280, 40) {
+        .Some(v) => {
+            assert v.0 == 960
+            assert v.1 == 40
+        },
+        .None => assert false,
+    }
+    match shrink_after_413(960, 40) {
+        .Some(v) => {
+            assert v.0 == 720
+            assert v.1 == 40
+        },
+        .None => assert false,
+    }
+    match shrink_after_413(720, 40) {
+        .Some(v) => {
+            assert v.0 == 640
+            assert v.1 == 40
+        },
+        .None => assert false,
+    }
+    assert shrink_after_413(640, 40).is_none()
+    assert shrink_after_413(640, 10).is_none()
+    assert shrink_after_413(320, 10).is_none()
+}
+
+test "413 shrink never undershoots quality floor" {
+    match shrink_after_413(1280, 45) {
+        .Some(v) => {
+            assert v.0 == 1280
+            assert v.1 == 40
+        },
+        .None => assert false,
+    }
+}
+
+test "413 shrink respects a user width below the floor" {
+    match shrink_after_413(320, 70) {
+        .Some(v) => {
+            assert v.0 == 320
+            assert v.1 == 55
+        },
+        .None => assert false,
+    }
+    assert shrink_after_413(320, 40).is_none()
+}
+
+test "retry backoff grows and caps" {
+    assert retry_delay_secs(0) == 1
+    assert retry_delay_secs(1) == 1
+    assert retry_delay_secs(2) == 2
+    assert retry_delay_secs(3) == 4
+    assert retry_delay_secs(4) == 8
+    assert retry_delay_secs(5) == 8
+    assert retry_delay_secs(100) == 8
+    assert MAX_RETRY_SECS == 8
+}
+
+test "policy constants stay sane" {
+    assert MIN_ADAPTIVE_QUALITY < 70
+    assert MIN_ADAPTIVE_WIDTH <= 640
+    assert HEARTBEAT_PROBE_EVERY >= 1
+}

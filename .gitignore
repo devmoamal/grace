@@ -1,0 +1,30 @@
+# Local state and test artifacts
+data/
+dev-data/
+tests/artifacts/
+tests/__pycache__/
+*.log
+
+# Build outputs (rebuild with scripts/build-all.sh)
+server/build/
+desktop/dist/
+ui/dist/
+ui/node_modules/
+ui/.vite/
+dist/
+build/
+
+# Blood caches / fetch dirs
+.blood/
+**/.blood/
+
+# Pre-existing workspace helper symlink (not part of the project)
+bloodland
+
+# Never commit secrets (keep the placeholder example)
+.env
+.env.*
+!.env.example
+
+# Compiled test helper
+tests/x11_target

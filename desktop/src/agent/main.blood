@@ -1,0 +1,373 @@
+/// Grace native desktop agent: `pair`, `run` and `status`.
+///
+/// `run` loops forever: capture the primary screen as JPEG through the native `Platform` shim,
+/// POST it to `/api/agent/frame`, and inject any mouse/keyboard commands the server returns.
+namespace agent
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Platform } {
+        dispatch()
+    }
+}
+
+priv fn dispatch() -> u8 needs { std.sys.Host, Platform } {
+    let args = std.os.args()
+    let action: Action = try {
+        parse_args(args)?
+    } catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("grace-agent: $message")
+            std.sys.Stdio.eprintln("")
+            std.sys.Stdio.eprintln(usage())
+            return 2
+        },
+    }
+    match action {
+        .Help => {
+            print_out(usage())
+            0
+        },
+        .Version => {
+            print_out("grace-agent ${VERSION}")
+            0
+        },
+        .Status => cmd_status(),
+        .Pair(opts) => cmd_pair(opts),
+        .Run(opts) => cmd_run(opts),
+    }
+}
+
+/// Writes one line to stdout, ignoring a closed pipe.
+priv fn print_out(text: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("$text\n") ?? ()
+}
+
+/// Reports the saved configuration (server, device id, name). The token is never printed.
+priv fn cmd_status() -> u8 needs { std.sys.Host } {
+    let path = config_path()
+    let loaded: Option<Config> = try {
+        load_config(path)?
+    } catch {
+        ConfigError { message } => {
+            std.sys.Stdio.eprintln("grace-agent: $message")
+            return 1
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("grace-agent: cannot read config file '$path'")
+            return 1
+        },
+    }
+    match loaded {
+        .Some(c) => {
+            print_out("config:    $path")
+            print_out("server:    ${c.server}")
+            print_out("device id: ${c.device_id}")
+            print_out("name:      ${c.name}")
+            0
+        },
+        .None => {
+            std.sys.Stdio.eprintln("grace-agent: not paired (no config file at '$path')")
+            1
+        },
+    }
+}
+
+/// `grace-agent pair --server URL --code CODE [--name NAME]`: exchanges a one-time pairing code
+/// for a device token, saves the config with mode 0600, and prints the non-secret fields.
+priv fn cmd_pair(opts: PairOptions) -> u8 needs { std.sys.Host } {
+    let PairOptions { server: raw_server, code, name } = opts
+    let server = trim_base_url(raw_server)
+    let url_error = try {
+        parse_http_url(server)?
+        ""
+    } catch {
+        HttpError { message } => message,
+    }
+    if url_error.len() > 0 {
+        std.sys.Stdio.eprintln("grace-agent: $url_error")
+        return 2
+    }
+    let body = pair_body(PairRequest { code: code.clone(), name: name.clone(), os: current_os(), version: VERSION })
+    let headers: Vec<str> = ["Content-Type: application/json", "Accept: application/json"]
+    let resp: HttpResponse = try {
+        request(server, "POST", "/api/agent/pair", headers, body, REQUEST_TIMEOUT_SECS)?
+    } catch {
+        HttpError { message } => {
+            std.sys.Stdio.eprintln("grace-agent: pairing failed: $message")
+            return 1
+        },
+    }
+    let text = std.text.from_utf8_slice(resp.body) ?? ""
+    if resp.status == 200 {
+        let parsed: PairResponse = try {
+            parse_pair_response(text)?
+        } catch {
+            ProtocolError { message } => {
+                std.sys.Stdio.eprintln("grace-agent: pairing failed: $message")
+                return 1
+            },
+        }
+        let path = config_path()
+        let config = Config {
+            server: server.clone(),
+            token: parsed.token,
+            device_id: parsed.device_id.clone(),
+            name: name.clone(),
+        }
+        try {
+            save_config(path, config)?
+        } catch {
+            ConfigError { message } => {
+                std.sys.Stdio.eprintln("grace-agent: $message")
+                return 1
+            },
+        }
+        print_out("Paired with ${parsed.server_name}.")
+        print_out("  device id: ${parsed.device_id}")
+        print_out("  server:    $server")
+        print_out("  config:    $path")
+        0
+    } else {
+        let detail = parse_error_message(text) ?? "request failed"
+        std.sys.Stdio.eprintln("grace-agent: pairing failed (HTTP ${resp.status}): $detail")
+        1
+    }
+}
+
+/// `grace-agent run [options]`: the capture/send/execute loop. Never returns 0 in normal
+/// operation; exits 1 on a rejected token (401) and 2 when required settings are missing.
+priv fn cmd_run(opts: RunOptions) -> u8 needs { std.sys.Host, Platform } {
+    let RunOptions { server: opt_server, token: opt_token, name: opt_name, max_width, quality, fps } = opts
+    let config_file = config_path()
+    let server: str = ""
+    let token: str = ""
+    let saved_name: str = ""
+    if opt_server is .None || opt_token is .None {
+        let loaded: Option<Config> = try {
+            load_config(config_file)?
+        } catch {
+            ConfigError { message } => {
+                std.sys.Stdio.eprintln("grace-agent: $message")
+                return 1
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("grace-agent: cannot read config file '$config_file'")
+                return 1
+            },
+        }
+        match loaded {
+            .Some(c) => {
+                server = c.server.clone()
+                token = c.token.clone()
+                saved_name = c.name.clone()
+            },
+            .None => (),
+        }
+    }
+    match opt_server {
+        .Some(v) => server = v.clone(),
+        .None => (),
+    }
+    match opt_token {
+        .Some(v) => token = v.clone(),
+        .None => (),
+    }
+    if is_blank(server) {
+        std.sys.Stdio.eprintln("grace-agent: missing server URL: pass --server URL or run 'grace-agent pair' first")
+        return 2
+    }
+    if token.len() == 0 {
+        std.sys.Stdio.eprintln("grace-agent: missing device token: pass --token TOKEN or run 'grace-agent pair' first")
+        return 2
+    }
+    if !valid_header_value(token) {
+        std.sys.Stdio.eprintln("grace-agent: invalid token (contains whitespace or control characters)")
+        return 2
+    }
+    let base_url = trim_base_url(server)
+    let url_error = try {
+        parse_http_url(base_url)?
+        ""
+    } catch {
+        HttpError { message } => message,
+    }
+    if url_error.len() > 0 {
+        std.sys.Stdio.eprintln("grace-agent: $url_error")
+        return 2
+    }
+    let name = match opt_name {
+        .Some(v) => if v.len() == 0 { if saved_name.len() > 0 { saved_name.clone() } else { DEFAULT_NAME } } else { v.clone() },
+        .None => if saved_name.len() > 0 { saved_name.clone() } else { DEFAULT_NAME },
+    }
+
+    let cur_width: u64 = max_width
+    let cur_quality: u64 = quality
+    let period_ms = 1000 / fps
+    let auth_header = "Authorization: Bearer $token"
+    // The server caps /api/agent/frame at 2 MiB, so the capture buffer stops at that limit.
+    let frame = std.bytes.Bytes.zeroed(MAX_CAPTURE_BYTES)
+    let frames_sent: u64 = 0
+    let capture_failures: u64 = 0
+    let injection_failures: u64 = 0
+    let failure_streak: u64 = 0
+    let heartbeat_only = false
+    let heartbeats_since_probe: u64 = 0
+    let oversize_heartbeats: u64 = 0
+    std.sys.Stdio.eprintln("grace-agent: '$name' streaming to $base_url ($fps fps, max width $max_width, quality $quality)")
+
+    loop {
+        let timer = std.time.Timer.start()
+        let capture_attempted = !heartbeat_only
+        let captured: i32 = if capture_attempted {
+            Platform.capture_jpeg(mut frame.slice_mut(0, MAX_CAPTURE_BYTES), cur_width.to_i32(), cur_quality.to_i32())
+        } else {
+            0
+        }
+        let packed: u64 = if capture_attempted { Platform.last_size() } else { 0 }
+        let capture_ok = capture_attempted && captured > 0 && packed != 0
+        if capture_attempted && !capture_ok && captured == -2 {
+            // The JPEG did not fit the 2 MiB buffer (which is also the server body limit).
+            match shrink_after_413(cur_width, cur_quality) {
+                .Some(next) => {
+                    cur_width = next.0
+                    cur_quality = next.1
+                    std.sys.Stdio.eprintln("grace-agent: encoded frame exceeds the 2 MiB limit; lowering quality to $cur_quality and max width to $cur_width")
+                },
+                .None => {
+                    if capture_failures == 0 || capture_failures % 100 == 0 {
+                        std.sys.Stdio.eprintln("grace-agent: encoded frame exceeds the 2 MiB limit even at quality $cur_quality and max width $cur_width; sending heartbeats")
+                    }
+                },
+            }
+        }
+        let send_len: u64 = if capture_ok { captured.to_u64() } else { 0 }
+        let frame_w = unpack_width(packed)
+        let frame_h = unpack_height(packed)
+        let headers: Vec<str> = ["$auth_header", "Content-Type: image/jpeg", "Accept: application/json"]
+        if capture_ok {
+            headers.push("X-Grace-Width: ${frame_w}")
+            headers.push("X-Grace-Height: ${frame_h}")
+        }
+        let body = frame.view_of()[0..send_len]
+        let resp: HttpResponse = try {
+            request(base_url, "POST", "/api/agent/frame", headers, body, REQUEST_TIMEOUT_SECS)?
+        } catch {
+            HttpError { message } => {
+                failure_streak += 1
+                let delay = retry_delay_secs(failure_streak)
+                std.sys.Stdio.eprintln("grace-agent: $message (retrying in ${delay}s)")
+                std.time.sleep(std.time.seconds(delay))
+                continue
+            },
+        }
+        if resp.status == 401 {
+            std.sys.Stdio.eprintln("grace-agent: token invalid or revoked (HTTP 401); pair again with 'grace-agent pair'")
+            return 1
+        }
+        if resp.status == 413 {
+            failure_streak += 1
+            let err_text = std.text.from_utf8_slice(resp.body) ?? ""
+            let detail = parse_error_message(err_text) ?? "frame too large"
+            if heartbeat_only {
+                // Even a 0-byte heartbeat was rejected: keep the 1s heartbeat cadence and log
+                // only occasionally instead of hammering the server.
+                oversize_heartbeats += 1
+                if oversize_heartbeats == 1 || oversize_heartbeats % 30 == 0 {
+                    std.sys.Stdio.eprintln("grace-agent: heartbeat rejected (HTTP 413): $detail; retrying in 1s")
+                }
+                std.time.sleep(std.time.seconds(1))
+                continue
+            }
+            match shrink_after_413(cur_width, cur_quality) {
+                .Some(next) => {
+                    cur_width = next.0
+                    cur_quality = next.1
+                    std.sys.Stdio.eprintln("grace-agent: frame rejected (HTTP 413): $detail; lowering quality to $cur_quality and max width to $cur_width")
+                    // Small pause between adaptive retries; at most a few steps reach the floor.
+                    std.time.sleep(std.time.millis(200))
+                },
+                .None => {
+                    heartbeat_only = true
+                    heartbeats_since_probe = 0
+                    oversize_heartbeats = 0
+                    std.sys.Stdio.eprintln("grace-agent: frame rejected (HTTP 413): $detail; already at quality $cur_quality and max width $cur_width, sending heartbeats")
+                    std.time.sleep(std.time.seconds(1))
+                },
+            }
+            continue
+        }
+        if resp.status != 200 {
+            failure_streak += 1
+            let delay = retry_delay_secs(failure_streak)
+            let err_text = std.text.from_utf8_slice(resp.body) ?? ""
+            let detail = parse_error_message(err_text) ?? "request failed"
+            std.sys.Stdio.eprintln("grace-agent: frame rejected (HTTP ${resp.status}): $detail (retrying in ${delay}s)")
+            std.time.sleep(std.time.seconds(delay))
+            continue
+        }
+        let text = std.text.from_utf8_slice(resp.body) ?? ""
+        let parsed: FrameResponse = try {
+            parse_frame_response(text)?
+        } catch {
+            ProtocolError { message } => {
+                failure_streak += 1
+                let delay = retry_delay_secs(failure_streak)
+                std.sys.Stdio.eprintln("grace-agent: $message (retrying in ${delay}s)")
+                std.time.sleep(std.time.seconds(delay))
+                continue
+            },
+        }
+        failure_streak = 0
+        let cmd_errors: u64 = 0
+        for cmd in parsed.commands {
+            match cmd {
+                Command.Mouse { a, x, y, b, d } => {
+                    let rc = Platform.mouse(a.to_i32(), x.to_i32(), y.to_i32(), b.to_i32(), d.to_i32())
+                    if rc < 0 {
+                        cmd_errors += 1
+                    }
+                },
+                Command.Key { a, c } => {
+                    let rc = Platform.key(a.to_i32(), c.to_i32())
+                    if rc < 0 {
+                        cmd_errors += 1
+                    }
+                },
+            }
+        }
+        if cmd_errors > 0 {
+            injection_failures += 1
+            if injection_failures == 1 || injection_failures % 100 == 0 {
+                std.sys.Stdio.eprintln("grace-agent: $cmd_errors input command(s) failed on frame $frames_sent")
+            }
+        }
+        if capture_ok {
+            capture_failures = 0
+            frames_sent += 1
+            if frames_sent == 1 || frames_sent % 100 == 0 {
+                let spent = timer.elapsed_ms()
+                std.sys.Stdio.eprintln("grace-agent: frame $frames_sent sent (${frame_w}x${frame_h}, ${send_len} bytes, ${spent} ms, seq ${parsed.seq})")
+            }
+        } else if capture_attempted {
+            capture_failures += 1
+            if capture_failures == 1 || capture_failures % 100 == 0 {
+                std.sys.Stdio.eprintln("grace-agent: screen capture failed (code $captured); sending heartbeats")
+            }
+        } else {
+            heartbeats_since_probe += 1
+            if heartbeats_since_probe >= HEARTBEAT_PROBE_EVERY {
+                heartbeats_since_probe = 0
+                heartbeat_only = false
+                std.sys.Stdio.eprintln("grace-agent: probing capture again at quality $cur_quality and max width $cur_width")
+            }
+        }
+        if capture_ok {
+            let spent = timer.elapsed_ms()
+            if spent < period_ms {
+                std.time.sleep(std.time.millis((period_ms - spent).to_i64()))
+            }
+        } else {
+            std.time.sleep(std.time.seconds(1))
+        }
+    }
+}

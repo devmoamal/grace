@@ -1,0 +1,33 @@
+/// The native platform shim, implemented in C per OS (see `platform/grace_platform.h`).
+///
+/// Blood passes `mut [u8]` as `(unsigned char *, size_t)`, so `capture_jpeg(mut out, ...)`
+/// matches `long grace_capture_jpeg(unsigned char *out, size_t cap, int max_width, int quality)`.
+///
+/// Return types are declared `i32` for the C functions that return `int`, and `i32` for
+/// `grace_capture_jpeg` as well: C `long` is 64-bit on Linux/macOS but 32-bit on Windows, and
+/// every meaningful result (JPEG length below 2 GiB, or a negative error such as -2) fits in
+/// the low 32 bits on all three ABIs.
+namespace agent
+
+/// Capture buffer size, equal to the Grace server's 2 MiB (2097152-byte) frame body limit.
+/// A JPEG that does not fit gets `-2` from the shim; the agent never allocates a larger buffer
+/// and sends a heartbeat / lowers quality and width instead (the server would answer 413).
+pub const MAX_CAPTURE_BYTES: u64 = 2 * 1024 * 1024
+
+extern service Platform {
+    fn capture_jpeg(mut out: [u8], max_width: i32, quality: i32) -> i32 = "grace_capture_jpeg";
+    fn last_size() -> u64 = "grace_last_size";
+    fn screen_size() -> u64 = "grace_screen_size";
+    fn mouse(action: i32, x: i32, y: i32, button: i32, delta: i32) -> i32 = "grace_mouse";
+    fn key(action: i32, code: i32) -> i32 = "grace_key";
+}
+
+/// Width/height packed into one `u64` as `(width << 32) | height`.
+pub fn unpack_width(packed: u64) -> u32 {
+    (packed >> 32).to_u32()
+}
+
+/// Height of a packed `(width << 32) | height` size.
+pub fn unpack_height(packed: u64) -> u32 {
+    (packed & 0xffff_ffff).to_u32()
+}

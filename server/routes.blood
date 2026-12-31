@@ -1,0 +1,1050 @@
+/// HTTP API routes and static UI serving for Grace.
+namespace server
+
+struct RegisterInput { username: str, password: str, invite: str }
+struct LoginInput { username: str, password: str }
+struct PasswordInput { current: str, fresh: str }
+struct PairInput { code: str, name: str, os: str, version: str }
+struct AuthCtx {
+    session_idx: u64,
+    user_idx: u64,
+    user_id: str,
+    username: str,
+    role: str,
+    csrf: str,
+}
+struct NewSession { token: str, csrf: str }
+
+fn parse_register(body: [u8]) -> Option<RegisterInput> {
+    let c = std.json.Cursor.new(body)
+    try {
+        let username = c.str_or("username", "")?
+        let password = c.str_or("password", "")?
+        let invite = c.str_or("invite", "")?
+        .Some(RegisterInput { username: username, password: password, invite: invite })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn parse_login(body: [u8]) -> Option<LoginInput> {
+    let c = std.json.Cursor.new(body)
+    try {
+        let username = c.str_or("username", "")?
+        let password = c.str_or("password", "")?
+        .Some(LoginInput { username: username, password: password })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn parse_password_input(body: [u8]) -> Option<PasswordInput> {
+    let c = std.json.Cursor.new(body)
+    try {
+        let current = c.str_or("currentPassword", "")?
+        let fresh = c.str_or("newPassword", "")?
+        .Some(PasswordInput { current: current, fresh: fresh })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn parse_pair_input(body: [u8]) -> Option<PairInput> {
+    let c = std.json.Cursor.new(body)
+    try {
+        let code = c.str_or("code", "")?
+        let name = c.str_or("name", "Desktop")?
+        let os = c.str_or("os", "unknown")?
+        let version = c.str_or("version", "")?
+        .Some(PairInput { code: code, name: name, os: os, version: version })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn parse_invite_hours(body: [u8]) -> Option<u64> {
+    if body.len() == 0u64 {
+        return .Some(24u64)
+    }
+    let c = std.json.Cursor.new(body)
+    try {
+        .Some(c.u64_or("expiresInHours", 24u64)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn parse_events(body: [u8]) -> Option<Vec<Command>> {
+    let c = std.json.Cursor.new(body)
+    try {
+        let arr = c.field("events")?
+        let out = Vec.with_capacity(8u64)
+        while arr.next_elem()? is .Some(el) {
+            if out.len() >= 64u64 {
+                return .None
+            }
+            let t = el.u64_or("t", 99u64)?
+            if t == 0u64 {
+                let a = el.u64_or("a", 99u64)?
+                let x = el.i64_or("x", -1i64)?
+                let y = el.i64_or("y", -1i64)?
+                let b = el.u64_or("b", 99u64)?
+                let d = el.i64_or("d", 0i64)?
+                let a_ok = a == 0u64 || a == 1u64 || a == 2u64 || a == 4u64
+                if !a_ok || x < 0i64 || x > 100000i64 || y < 0i64 || y > 100000i64 || b > 2u64 || d < -100i64 || d > 100i64 {
+                    return .None
+                }
+                out.push(Command { t: 0u8, a: a.to_u8(), x: x, y: y, b: b.to_u8(), d: d, c: 0i64 })
+            } else if t == 1u64 {
+                let a = el.u64_or("a", 99u64)?
+                let kc = el.i64_or("c", -1i64)?
+                let c_ok = (kc >= 32i64 && kc <= 126i64) || (kc >= 256i64 && kc <= 301i64)
+                if a > 1u64 || !c_ok {
+                    return .None
+                }
+                out.push(Command { t: 1u8, a: a.to_u8(), x: 0i64, y: 0i64, b: 0u8, d: 0i64, c: kc })
+            } else {
+                return .None
+            }
+        }
+        .Some(out)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn cookie_value(cookie: str, name: str) -> Option<str> {
+    let parts = cookie.split(";")
+    for i in 0..parts.len() {
+        let part: str = parts[i].trim().clone()
+        let eq = std.text.find_byte_in(part, 0u64, part.len(), 61u8)
+        if eq < part.len() {
+            let key = part[0u64..eq].trim()
+            if key == name {
+                return .Some(part[eq + 1u64..part.len()].trim().clone())
+            }
+        }
+    }
+    .None
+}
+
+fn bearer_from_header(auth: str) -> Option<str> {
+    let t = auth.trim()
+    if t.len() <= 7u64 {
+        return .None
+    }
+    let prefix = t[0u64..7u64]
+    if !std.text.eq_ignore_ascii_case(prefix, "Bearer ") {
+        return .None
+    }
+    let tok = t[7u64..t.len()].trim()
+    if tok.len() == 0u64 {
+        return .None
+    }
+    .Some(tok)
+}
+
+fn query_param(query: str, name: str) -> Option<str> {
+    let parts = query.split("&")
+    for i in 0..parts.len() {
+        let part: str = parts[i].clone()
+        let eq = std.text.find_byte_in(part, 0u64, part.len(), 61u8)
+        if eq < part.len() {
+            let key = part[0u64..eq]
+            if key == name {
+                return .Some(part[eq + 1u64..part.len()].clone())
+            }
+        }
+    }
+    .None
+}
+
+fn get_auth(mut app: App, req: HttpReq, now: i64) -> Option<AuthCtx> {
+    let tok = cookie_value(req.cookie, "grace_session") ?? ""
+    if tok.len() == 0u64 {
+        return .None
+    }
+    let h = hash_token(tok)
+    let .Some(sidx) = find_session_idx(app, h) else { return .None }
+    if app.p.sessions[sidx].expires_at <= now || now - app.p.sessions[sidx].last_seen > SESSION_IDLE_SECS {
+        return .None
+    }
+    let user_id = app.p.sessions[sidx].user_id.clone()
+    let csrf = app.p.sessions[sidx].csrf.clone()
+    app.p.sessions[sidx].last_seen = now
+    let .Some(uidx) = find_user_by_id(app, user_id) else { return .None }
+    .Some(AuthCtx {
+        session_idx: sidx
+        user_idx: uidx
+        user_id: user_id
+        username: app.p.users[uidx].username.clone()
+        role: app.p.users[uidx].role.clone()
+        csrf: csrf
+    })
+}
+
+fn csrf_ok(ctx: AuthCtx, req: HttpReq) -> bool {
+    ctx.csrf.len() > 0u64 && ct_eq_str(ctx.csrf, req.csrf)
+}
+
+fn is_json_req(req: HttpReq) -> bool {
+    let ct = req.content_type.trim()
+    if ct.len() < 16u64 {
+        return false
+    }
+    std.text.eq_ignore_ascii_case(ct[0u64..16u64], "application/json")
+}
+
+/// Global cap on Argon2 work (valid or dummy) so a single event loop cannot be saturated.
+fn take_auth_budget(mut app: App, now: i64) -> bool {
+    if attempt_blocked(app, "auth:work", now) {
+        return false
+    }
+    record_failure(mut app, "auth:work", 60i64, MAX_AUTH_WORK_PER_MIN, now)
+    true
+}
+
+fn session_cookie(token: str, req: HttpReq, secure_env: bool) -> str {
+    let out = "grace_session="
+    out.push(token)
+    out.push("; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200")
+    if secure_env || std.text.eq_ignore_ascii_case(req.forwarded_proto, "https") {
+        out.push("; Secure")
+    }
+    out
+}
+
+fn cleared_cookie(req: HttpReq, secure_env: bool) -> str {
+    let out = "grace_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+    if secure_env || std.text.eq_ignore_ascii_case(req.forwarded_proto, "https") {
+        out.push("; Secure")
+    }
+    out
+}
+
+fn auth_body(app: App, user_idx: u64, csrf: str) -> std.bytes.Bytes {
+    let u = app.p.users[user_idx]
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"user\":{\"id\":")
+    json_escape(mut b, u.id)
+    b.push_str(",\"username\":")
+    json_escape(mut b, u.username)
+    b.push_str(",\"role\":")
+    json_escape(mut b, u.role)
+    b.push_str(",\"createdAt\":")
+    b.push_i64(u.created_at)
+    b.push_str("},\"csrf\":")
+    json_escape(mut b, csrf)
+    b.push_str("}")
+    b
+}
+
+fn create_session(mut app: App, user_id: str, now: i64) -> Option<NewSession> needs { std.sys.Random } {
+    let token = try {
+        rand_hex(32u64)?
+    } catch {
+        _ => return .None,
+    }
+    let csrf = try {
+        rand_hex(24u64)?
+    } catch {
+        _ => return .None,
+    }
+    let th = hash_token(token)
+    app.p.sessions.push(Session {
+        token_hash: th
+        user_id: user_id.clone()
+        csrf: csrf.clone()
+        created_at: now
+        expires_at: now + SESSION_TTL_SECS
+        last_seen: now
+    })
+    .Some(NewSession { token: token, csrf: csrf })
+}
+
+fn remove_session(mut app: App, idx: u64) {
+    let _ = std.Vec.try_remove(mut app.p.sessions, idx)
+}
+
+fn remove_pairing(mut app: App, idx: u64) {
+    let _ = std.Vec.try_remove(mut app.p.pairings, idx)
+}
+
+fn remove_device_storage(mut app: App, device_idx: u64, device_id: str) {
+    let _ = std.Vec.try_remove(mut app.p.devices, device_idx)
+    if find_frame_idx(app, device_id) is .Some(fi) {
+        let _ = std.Vec.try_remove(mut app.frames, fi)
+    }
+    if find_queue_idx(app, device_id) is .Some(qi) {
+        let _ = std.Vec.try_remove(mut app.queues, qi)
+    }
+}
+
+fn dummy_password_work(password: str) {
+    let salt = std.bytes.of_str("0123456789abcdef")
+    let pw = std.bytes.of_str(password)
+    try {
+        let _ = std.crypto.argon2id(pw.view_of(), salt.view_of(), ARGON_MEM_KIB, ARGON_ITERS, ARGON_LANES, 32u64)?
+    } catch {
+        _ => (),
+    }
+}
+
+fn push_bool(mut b: std.bytes.Bytes, v: bool) {
+    if v {
+        b.push_str("true")
+    } else {
+        b.push_str("false")
+    }
+}
+
+// ---- public endpoints ----
+
+fn handle_health() -> Resp {
+    resp_json(200u16, "{\"ok\":true,\"service\":\"grace-server\",\"version\":\"1.0.0\"}")
+}
+
+fn handle_status(app: App) -> Resp {
+    let bootstrap = app.p.users.len() == 0u64
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"bootstrap\":")
+    push_bool(mut b, bootstrap)
+    b.push_str(",\"appName\":\"Grace\",\"version\":\"1.0.0\",\"registration\":")
+    if bootstrap {
+        b.push_str("\"bootstrap\"")
+    } else {
+        b.push_str("\"closed\"")
+    }
+    b.push_str("}")
+    resp_bytes(200u16, "application/json; charset=utf-8", move b)
+}
+
+fn handle_register(mut app: App, req: HttpReq, body: [u8], now: i64) -> Resp needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !is_json_req(req) {
+        return resp_error(415u16, "unsupported_media_type", "Use Content-Type: application/json")
+    }
+    if app.p.users.len() > 0u64 {
+        return resp_error(403u16, "registration_closed", "This server has a single administrator login; registration is closed")
+    }
+    let .Some(inp) = parse_register(body) else { return resp_error(400u16, "invalid_request", "Expected a JSON object with username and password") }
+    let username = inp.username.trim()
+    if !valid_username(username) {
+        return resp_error(400u16, "invalid_username", "Use 3-32 lowercase letters, digits, _ or -, starting with a letter")
+    }
+    if !valid_password(inp.password) {
+        return resp_error(400u16, "weak_password", "Use 12-256 characters with at least 3 of: lowercase, uppercase, digit, symbol")
+    }
+    if !take_auth_budget(mut app, now) {
+        return resp_error(429u16, "rate_limited", "Too many authentication attempts. Try again shortly")
+    }
+    let uid = try {
+        new_id()?
+    } catch {
+        _ => return resp_error(500u16, "internal_error", "Could not create account"),
+    }
+    let ph = try {
+        hash_password(inp.password)?
+    } catch {
+        _ => return resp_error(500u16, "internal_error", "Could not hash password"),
+    }
+    app.p.users.push(User {
+        id: uid.clone()
+        username: username.clone()
+        password_hash: ph
+        role: "admin".clone()
+        created_at: now
+    })
+    let .Some(ns) = create_session(mut app, uid, now) else { return resp_error(500u16, "internal_error", "Could not create session") }
+    add_audit(mut app, username, "auth.register", "single admin", now)
+    save_state(app)
+    let uidx = find_user_by_id(app, uid) ?? 0u64
+    let ab = auth_body(app, uidx, ns.csrf)
+    let r = resp_bytes(201u16, "application/json; charset=utf-8", move ab)
+    r.set_cookie = session_cookie(ns.token, req, app.secure_cookie)
+    r
+}
+
+fn handle_login(mut app: App, req: HttpReq, body: [u8], now: i64) -> Resp needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !is_json_req(req) {
+        return resp_error(415u16, "unsupported_media_type", "Use Content-Type: application/json")
+    }
+    let .Some(inp) = parse_login(body) else { return resp_error(400u16, "invalid_request", "Expected username and password") }
+    let username = inp.username.trim()
+    if !valid_username(username) {
+        return resp_error(401u16, "invalid_credentials", "Invalid username or password")
+    }
+    let key = "login:"
+    key.push(username)
+    if attempt_blocked(app, key, now) {
+        return resp_error(429u16, "rate_limited", "Too many attempts. Try again in a few minutes")
+    }
+    if !take_auth_budget(mut app, now) {
+        return resp_error(429u16, "rate_limited", "Too many attempts. Try again shortly")
+    }
+    let found = find_user_idx(app, username)
+    if found is .None {
+        dummy_password_work(inp.password)
+        record_failure(mut app, key, 900i64, 5u64, now)
+        return resp_error(401u16, "invalid_credentials", "Invalid username or password")
+    }
+    let uidx = found ?? 0u64
+    let ok = verify_password(inp.password, app.p.users[uidx].password_hash)
+    if !ok {
+        record_failure(mut app, key, 900i64, 5u64, now)
+        return resp_error(401u16, "invalid_credentials", "Invalid username or password")
+    }
+    clear_failures(mut app, key)
+    let uid = app.p.users[uidx].id.clone()
+    let .Some(ns) = create_session(mut app, uid, now) else { return resp_error(500u16, "internal_error", "Could not create session") }
+    add_audit(mut app, username, "auth.login", "password", now)
+    save_state(app)
+    let ab = auth_body(app, uidx, ns.csrf)
+    let r = resp_bytes(200u16, "application/json; charset=utf-8", move ab)
+    r.set_cookie = session_cookie(ns.token, req, app.secure_cookie)
+    r
+}
+
+fn handle_logout(mut app: App, req: HttpReq, now: i64) -> Resp needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Some(ctx) = get_auth(mut app, req, now) else { return resp_error(401u16, "unauthenticated", "Sign in required") }
+    if !csrf_ok(ctx, req) {
+        return resp_error(403u16, "csrf_failed", "Invalid CSRF token")
+    }
+    let sidx = ctx.session_idx
+    let username = ctx.username.clone()
+    remove_session(mut app, sidx)
+    add_audit(mut app, username, "auth.logout", "", now)
+    save_state(app)
+    let r = resp_json(200u16, "{\"ok\":true}")
+    r.set_cookie = cleared_cookie(req, app.secure_cookie)
+    r
+}
+
+fn handle_me(mut app: App, req: HttpReq, now: i64) -> Resp {
+    let .Some(ctx) = get_auth(mut app, req, now) else { return resp_error(401u16, "unauthenticated", "Sign in required") }
+    let uidx = ctx.user_idx
+    let csrf = ctx.csrf.clone()
+    let ab = auth_body(app, uidx, csrf)
+    resp_bytes(200u16, "application/json; charset=utf-8", move ab)
+}
+
+fn handle_password(mut app: App, req: HttpReq, body: [u8], now: i64) -> Resp needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !is_json_req(req) {
+        return resp_error(415u16, "unsupported_media_type", "Use Content-Type: application/json")
+    }
+    let .Some(ctx) = get_auth(mut app, req, now) else { return resp_error(401u16, "unauthenticated", "Sign in required") }
+    if !csrf_ok(ctx, req) {
+        return resp_error(403u16, "csrf_failed", "Invalid CSRF token")
+    }
+    let .Some(inp) = parse_password_input(body) else { return resp_error(400u16, "invalid_request", "Expected currentPassword and newPassword") }
+    if !valid_password(inp.fresh) {
+        return resp_error(400u16, "weak_password", "Use 12-256 characters with at least 3 of: lowercase, uppercase, digit, symbol")
+    }
+    let uidx = ctx.user_idx
+    if !take_auth_budget(mut app, now) {
+        return resp_error(429u16, "rate_limited", "Too many authentication attempts. Try again shortly")
+    }
+    if !verify_password(inp.current, app.p.users[uidx].password_hash) {
+        return resp_error(403u16, "invalid_password", "Current password is incorrect")
+    }
+    let ph = try {
+        hash_password(inp.fresh)?
+    } catch {
+        _ => return resp_error(500u16, "internal_error", "Could not hash password"),
+    }
+    app.p.users[uidx].password_hash = ph
+    // Invalidate every session for this user except the current one.
+    let uid = ctx.user_id.clone()
+    let keep_sid = ctx.session_idx
+    let keep = Vec.with_capacity(app.p.sessions.len())
+    for i in 0..app.p.sessions.len() {
+        if app.p.sessions[i].user_id != uid {
+            keep.push(Session {
+                token_hash: app.p.sessions[i].token_hash.clone()
+                user_id: app.p.sessions[i].user_id.clone()
+                csrf: app.p.sessions[i].csrf.clone()
+                created_at: app.p.sessions[i].created_at
+                expires_at: app.p.sessions[i].expires_at
+                last_seen: app.p.sessions[i].last_seen
+            })
+        } else if i == keep_sid {
+            keep.push(Session {
+                token_hash: app.p.sessions[i].token_hash.clone()
+                user_id: app.p.sessions[i].user_id.clone()
+                csrf: app.p.sessions[i].csrf.clone()
+                created_at: app.p.sessions[i].created_at
+                expires_at: app.p.sessions[i].expires_at
+                last_seen: app.p.sessions[i].last_seen
+            })
+        }
+    }
+    app.p.sessions = keep
+    add_audit(mut app, ctx.username.clone(), "auth.password_changed", "", now)
+    save_state(app)
+    resp_json(200u16, "{\"ok\":true}")
+}
+
+// ---- devices ----
+
+fn handle_devices_list(mut app: App, req: HttpReq, now: i64) -> Resp {
+    let .Some(_ctx) = get_auth(mut app, req, now) else { return resp_error(401u16, "unauthenticated", "Sign in required") }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"devices\":[")
+    for i in 0..app.p.devices.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let d = app.p.devices[i]
+        b.push_str("{\"id\":")
+        json_escape(mut b, d.id)
+        b.push_str(",\"name\":")
+        json_escape(mut b, d.name)
+        b.push_str(",\"os\":")
+        json_escape(mut b, d.os)
+        b.push_str(",\"online\":")
+        push_bool(mut b, is_online(d, now))
+        b.push_str(",\"createdAt\":")
+        b.push_i64(d.created_at)
+        b.push_str(",\"lastSeen\":")
+        b.push_i64(d.last_seen)
+        let seq = 0u64
+        let fw = 0u64
+        let fh = 0u64
+        if find_frame_idx(app, d.id) is .Some(fi) {
+            seq = app.frames[fi].seq
+            fw = app.frames[fi].width
+            fh = app.frames[fi].height
+        }
+        b.push_str(",\"seq\":")
+        b.push_u64(seq)
+        b.push_str(",\"width\":")
+        b.push_u64(fw)
+        b.push_str(",\"height\":")
+        b.push_u64(fh)
+        b.push_byte(125u8)
+    }
+    b.push_str("]}")
+    resp_bytes(200u16, "application/json; charset=utf-8", move b)
+}
+
+fn handle_pairing_create(mut app: App, req: HttpReq, now: i64) -> Resp needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Some(ctx) = get_auth(mut app, req, now) else { return resp_error(401u16, "unauthenticated", "Sign in required") }
+    if !csrf_ok(ctx, req) {
+        return resp_error(403u16, "csrf_failed", "Invalid CSRF token")
+    }
+    prune_expired(mut app, now)
+    if app.p.devices.len() >= MAX_DEVICES {
+        return resp_error(409u16, "device_limit", "Device limit reached")
+    }
+    let code = try {
+        rand_code(2u64, 4u64)?
+    } catch {
+        _ => return resp_error(500u16, "internal_error", "Could not create pairing code"),
+    }
+    let normalized = normalize_code(code)
+    let ch = hash_token(normalized)
+    app.p.pairings.push(PairingCode { code_hash: ch, created_by: ctx.user_id.clone(), expires_at: now + PAIR_TTL_SECS })
+    if app.p.pairings.len() > 200u64 {
+        std.Vec.drop_front(mut app.p.pairings, 1u64)
+    }
+    add_audit(mut app, ctx.username.clone(), "device.pairing_created", "", now)
+    save_state(app)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"code\":")
+    json_escape(mut b, code)
+    b.push_str(",\"expiresAt\":")
+    b.push_i64(now + PAIR_TTL_SECS)
+    b.push_str("}")
+    resp_bytes(201u16, "application/json; charset=utf-8", move b)
+}
+
+fn handle_device_delete(mut app: App, req: HttpReq, device_id: str, now: i64) -> Resp needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Some(ctx) = get_auth(mut app, req, now) else { return resp_error(401u16, "unauthenticated", "Sign in required") }
+    if !csrf_ok(ctx, req) {
+        return resp_error(403u16, "csrf_failed", "Invalid CSRF token")
+    }
+    let .Some(di) = find_device_idx(app, device_id) else { return resp_error(404u16, "not_found", "Device not found") }
+    if ctx.role != "admin" && app.p.devices[di].owner_id != ctx.user_id {
+        return resp_error(403u16, "forbidden", "You cannot remove this device")
+    }
+    let name = app.p.devices[di].name.clone()
+    let did = app.p.devices[di].id.clone()
+    remove_device_storage(mut app, di, did)
+    add_audit(mut app, ctx.username.clone(), "device.removed", name, now)
+    save_state(app)
+    resp_json(200u16, "{\"ok\":true}")
+}
+
+fn handle_frame_get(mut app: App, req: HttpReq, device_id: str, now: i64) -> Resp {
+    let .Some(_ctx) = get_auth(mut app, req, now) else { return resp_error(401u16, "unauthenticated", "Sign in required") }
+    if find_device_idx(app, device_id) is .None {
+        return resp_error(404u16, "not_found", "Device not found")
+    }
+    let after: u64 = if query_param(req.query, "after") is .Some(v) {
+        try { std.num.parse_u64(v)? } catch { _ => 0u64 }
+    } else {
+        0u64
+    }
+    let .Some(fi) = find_frame_idx(app, device_id) else { return resp_empty(204u16) }
+    if app.frames[fi].seq <= after {
+        return resp_empty(204u16)
+    }
+    let seq = app.frames[fi].seq
+    let w = app.frames[fi].width
+    let h = app.frames[fi].height
+    let body = std.bytes.Bytes.with_capacity(app.frames[fi].jpeg.len())
+    body.push_bytes(app.frames[fi].jpeg.view_of())
+    let r = resp_bytes(200u16, "image/jpeg", move body)
+    resp_header(mut r, "X-Grace-Seq", u64_text(seq))
+    resp_header(mut r, "X-Grace-Width", u64_text(w))
+    resp_header(mut r, "X-Grace-Height", u64_text(h))
+    r
+}
+
+fn u64_text(v: u64) -> str {
+    let s = ""
+    s.push_u64(v)
+    s
+}
+
+fn handle_input(mut app: App, req: HttpReq, body: [u8], device_id: str, now: i64) -> Resp needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !is_json_req(req) {
+        return resp_error(415u16, "unsupported_media_type", "Use Content-Type: application/json")
+    }
+    let .Some(ctx) = get_auth(mut app, req, now) else { return resp_error(401u16, "unauthenticated", "Sign in required") }
+    if !csrf_ok(ctx, req) {
+        return resp_error(403u16, "csrf_failed", "Invalid CSRF token")
+    }
+    if find_device_idx(app, device_id) is .None {
+        return resp_error(404u16, "not_found", "Device not found")
+    }
+    let .Some(events) = parse_events(body) else { return resp_error(400u16, "invalid_events", "Events must be a valid array of at most 64 mouse/key events") }
+    let qidx: u64 = if find_queue_idx(app, device_id) is .Some(i) {
+        i
+    } else {
+        app.queues.push(CommandQueue { device_id: device_id.clone(), items: Vec.with_capacity(64u64) })
+        app.queues.len() - 1u64
+    }
+    for i in 0..events.len() {
+        if app.queues[qidx].items.len() >= 256u64 {
+            std.Vec.drop_front(mut app.queues[qidx].items, 1u64)
+        }
+        app.queues[qidx].items.push(events[i])
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":true,\"queued\":")
+    b.push_u64(app.queues[qidx].items.len())
+    b.push_str("}")
+    resp_bytes(200u16, "application/json; charset=utf-8", move b)
+}
+
+// ---- admin ----
+
+fn handle_invites_list(mut app: App, req: HttpReq, now: i64) -> Resp {
+    let .Some(ctx) = get_auth(mut app, req, now) else { return resp_error(401u16, "unauthenticated", "Sign in required") }
+    if ctx.role != "admin" {
+        return resp_error(403u16, "forbidden", "Administrator access required")
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"invites\":[")
+    let n = app.p.invites.len()
+    let first = true
+    for k in 0..n {
+        let i = n - 1u64 - k
+        if !first { b.push_byte(44u8) }
+        first = false
+        let inv = app.p.invites[i]
+        b.push_str("{\"id\":")
+        json_escape(mut b, inv.id)
+        b.push_str(",\"createdAt\":")
+        b.push_i64(inv.created_at)
+        b.push_str(",\"expiresAt\":")
+        b.push_i64(inv.expires_at)
+        b.push_str(",\"usedAt\":")
+        b.push_i64(inv.used_at)
+        b.push_str(",\"usedBy\":")
+        json_escape(mut b, inv.used_by)
+        b.push_str(",\"expired\":")
+        push_bool(mut b, inv.expires_at <= now)
+        b.push_byte(125u8)
+    }
+    b.push_str("]}")
+    resp_bytes(200u16, "application/json; charset=utf-8", move b)
+}
+
+fn handle_invite_create(mut app: App, req: HttpReq, body: [u8], now: i64) -> Resp needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !is_json_req(req) {
+        return resp_error(415u16, "unsupported_media_type", "Use Content-Type: application/json")
+    }
+    let .Some(ctx) = get_auth(mut app, req, now) else { return resp_error(401u16, "unauthenticated", "Sign in required") }
+    if !csrf_ok(ctx, req) {
+        return resp_error(403u16, "csrf_failed", "Invalid CSRF token")
+    }
+    if ctx.role != "admin" {
+        return resp_error(403u16, "forbidden", "Administrator access required")
+    }
+    let .Some(hours) = parse_invite_hours(body) else { return resp_error(400u16, "invalid_request", "expiresInHours must be a number") }
+    if hours < 1u64 || hours > 168u64 {
+        return resp_error(400u16, "invalid_request", "expiresInHours must be between 1 and 168")
+    }
+    let code = try {
+        rand_code(4u64, 4u64)?
+    } catch {
+        _ => return resp_error(500u16, "internal_error", "Could not create invite"),
+    }
+    let iid = try {
+        new_id()?
+    } catch {
+        _ => return resp_error(500u16, "internal_error", "Could not create invite"),
+    }
+    let normalized = normalize_code(code)
+    let ch = hash_token(normalized)
+    let expires = now + hours.to_i64() * 3600i64
+    app.p.invites.push(Invite {
+        id: iid.clone()
+        code_hash: ch
+        created_by: ctx.user_id.clone()
+        created_at: now
+        expires_at: expires
+        used_at: 0i64
+        used_by: ""
+    })
+    if app.p.invites.len() > 500u64 {
+        std.Vec.drop_front(mut app.p.invites, 1u64)
+    }
+    add_audit(mut app, ctx.username.clone(), "admin.invite_created", "", now)
+    save_state(app)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"invite\":{\"id\":")
+    json_escape(mut b, iid)
+    b.push_str(",\"code\":")
+    json_escape(mut b, code)
+    b.push_str(",\"expiresAt\":")
+    b.push_i64(expires)
+    b.push_str("}}")
+    resp_bytes(201u16, "application/json; charset=utf-8", move b)
+}
+
+fn handle_audit_list(mut app: App, req: HttpReq, now: i64) -> Resp {
+    let .Some(ctx) = get_auth(mut app, req, now) else { return resp_error(401u16, "unauthenticated", "Sign in required") }
+    if ctx.role != "admin" {
+        return resp_error(403u16, "forbidden", "Administrator access required")
+    }
+    let limit: u64 = if query_param(req.query, "limit") is .Some(v) {
+        let n = try { std.num.parse_u64(v)? } catch { _ => 100u64 }
+        if n < 1u64 { 1u64 } else if n > 200u64 { 200u64 } else { n }
+    } else {
+        100u64
+    }
+    let total = app.p.audit.len()
+    let count = if total < limit { total } else { limit }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"events\":[")
+    for k in 0..count {
+        let i = total - 1u64 - k
+        if k > 0u64 { b.push_byte(44u8) }
+        let ev = app.p.audit[i]
+        b.push_str("{\"at\":")
+        b.push_i64(ev.at)
+        b.push_str(",\"username\":")
+        json_escape(mut b, ev.username)
+        b.push_str(",\"action\":")
+        json_escape(mut b, ev.action)
+        b.push_str(",\"detail\":")
+        json_escape(mut b, ev.detail)
+        b.push_byte(125u8)
+    }
+    b.push_str("]}")
+    resp_bytes(200u16, "application/json; charset=utf-8", move b)
+}
+
+// ---- desktop agent ----
+
+fn handle_agent_pair(mut app: App, req: HttpReq, body: [u8], now: i64) -> Resp needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !is_json_req(req) {
+        return resp_error(415u16, "unsupported_media_type", "Use Content-Type: application/json")
+    }
+    let key = "pair:fail"
+    let .Some(inp) = parse_pair_input(body) else {
+        record_failure(mut app, key, 300i64, 30u64, now)
+        if attempt_blocked(app, key, now) {
+            return resp_error(429u16, "rate_limited", "Too many pairing attempts. Try again later")
+        }
+        return resp_error(400u16, "invalid_request", "Expected JSON with code, name and os")
+    }
+    let normalized = normalize_code(inp.code)
+    let ch = hash_token(normalized)
+    let found_pairing: Option<u64> = if normalized.len() == 0u64 { .None } else { find_pairing_by_hash(app, ch) }
+    let .Some(pi) = found_pairing else {
+        record_failure(mut app, key, 300i64, 30u64, now)
+        if attempt_blocked(app, key, now) {
+            return resp_error(429u16, "rate_limited", "Too many pairing attempts. Try again later")
+        }
+        return resp_error(401u16, "invalid_pairing", "Pairing code is invalid or expired")
+    }
+    if app.p.pairings[pi].expires_at <= now {
+        remove_pairing(mut app, pi)
+        record_failure(mut app, key, 300i64, 30u64, now)
+        if attempt_blocked(app, key, now) {
+            return resp_error(429u16, "rate_limited", "Too many pairing attempts. Try again later")
+        }
+        return resp_error(401u16, "invalid_pairing", "Pairing code is invalid or expired")
+    }
+    // Valid one-time codes always work while under the device cap; failed guesses cannot lock pairing out.
+    if app.p.devices.len() >= MAX_DEVICES {
+        return resp_error(409u16, "device_limit", "Device limit reached")
+    }
+    let owner_id = app.p.pairings[pi].created_by.clone()
+    remove_pairing(mut app, pi)
+    let os = if valid_os(inp.os) { inp.os.clone() } else { "unknown" }
+    let name = clean_label(inp.name, 48u64)
+    let final_name = if name.len() == 0u64 { "Desktop".clone() } else { name }
+    let did = try {
+        new_id()?
+    } catch {
+        _ => return resp_error(500u16, "internal_error", "Could not register device"),
+    }
+    let token = try {
+        rand_hex(32u64)?
+    } catch {
+        _ => return resp_error(500u16, "internal_error", "Could not register device"),
+    }
+    let th = hash_token(token)
+    app.p.devices.push(Device {
+        id: did.clone()
+        name: final_name.clone()
+        os: os
+        token_hash: th
+        created_at: now
+        last_seen: now
+        owner_id: owner_id.clone()
+    })
+    let uname = username_of(app, owner_id)
+    add_audit(mut app, uname, "device.paired", final_name, now)
+    save_state(app)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"deviceId\":")
+    json_escape(mut b, did)
+    b.push_str(",\"token\":")
+    json_escape(mut b, token)
+    b.push_str(",\"serverName\":\"Grace\"}")
+    resp_bytes(200u16, "application/json; charset=utf-8", move b)
+}
+fn commands_json(mut app: App, device_id: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91u8)
+    if find_queue_idx(app, device_id) is .Some(qi) {
+        let n = app.queues[qi].items.len()
+        for i in 0..n {
+            if i > 0u64 { b.push_byte(44u8) }
+            let cmd = app.queues[qi].items[i]
+            if cmd.t == 0u8 {
+                b.push_str("{\"t\":0,\"a\":")
+                b.push_u64(cmd.a.to_u64())
+                b.push_str(",\"x\":")
+                b.push_i64(cmd.x)
+                b.push_str(",\"y\":")
+                b.push_i64(cmd.y)
+                b.push_str(",\"b\":")
+                b.push_u64(cmd.b.to_u64())
+                b.push_str(",\"d\":")
+                b.push_i64(cmd.d)
+                b.push_byte(125u8)
+            } else {
+                b.push_str("{\"t\":1,\"a\":")
+                b.push_u64(cmd.a.to_u64())
+                b.push_str(",\"c\":")
+                b.push_i64(cmd.c)
+                b.push_byte(125u8)
+            }
+        }
+        app.queues[qi].items.clear()
+    }
+    b.push_byte(93u8)
+    b
+}
+
+fn handle_agent_frame(mut app: App, req: HttpReq, body: [u8], now: i64) -> Resp needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Some(token) = bearer_from_header(req.authorization) else { return resp_error(401u16, "unauthorized", "Missing device token") }
+    let th = hash_token(token)
+    let .Some(di) = find_device_by_token(app, th) else { return resp_error(401u16, "unauthorized", "Invalid device token") }
+    app.p.devices[di].last_seen = now
+    let device_id = app.p.devices[di].id.clone()
+    let mut_seq = 0u64
+    if body.len() > 0u64 {
+        let w = parse_dim(req.h_width)
+        let h = parse_dim(req.h_height)
+        let jpeg = std.bytes.Bytes.with_capacity(body.len())
+        jpeg.push_bytes(body)
+        if find_frame_idx(app, device_id) is .Some(fi) {
+            app.frames[fi].jpeg = jpeg
+            app.frames[fi].seq += 1u64
+            app.frames[fi].width = w
+            app.frames[fi].height = h
+            mut_seq = app.frames[fi].seq
+        } else {
+            app.frames.push(FrameBuffer { device_id: device_id.clone(), jpeg: jpeg, seq: 1u64, width: w, height: h })
+            mut_seq = 1u64
+        }
+    } else if find_frame_idx(app, device_id) is .Some(fi) {
+        mut_seq = app.frames[fi].seq
+    }
+    let cmds = commands_json(mut app, device_id)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":true,\"seq\":")
+    b.push_u64(mut_seq)
+    b.push_str(",\"commands\":")
+    b.push_bytes(cmds.view_of())
+    b.push_str("}")
+    resp_bytes(200u16, "application/json; charset=utf-8", move b)
+}
+
+fn parse_dim(raw: str) -> u64 {
+    if raw.len() == 0u64 {
+        return 0u64
+    }
+    let n = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        _ => return 0u64,
+    }
+    if n > 16384u64 { 16384u64 } else { n }
+}
+
+// ---- static UI ----
+
+fn content_type_for(path: str) -> str {
+    if path.ends_with(".html") { "text/html; charset=utf-8" }
+    else if path.ends_with(".js") || path.ends_with(".mjs") { "text/javascript; charset=utf-8" }
+    else if path.ends_with(".css") { "text/css; charset=utf-8" }
+    else if path.ends_with(".svg") { "image/svg+xml" }
+    else if path.ends_with(".png") { "image/png" }
+    else if path.ends_with(".ico") { "image/x-icon" }
+    else if path.ends_with(".json") { "application/json; charset=utf-8" }
+    else if path.ends_with(".woff2") { "font/woff2" }
+    else if path.ends_with(".txt") { "text/plain; charset=utf-8" }
+    else { "application/octet-stream" }
+}
+
+fn has_dot(path: str) -> bool {
+    let q = std.text.find_byte_in(path, 0u64, path.len(), 46u8)
+    q < path.len()
+}
+
+fn handle_static(app: App, req: HttpReq) -> Resp needs { std.sys.Fs } {
+    if req.method != "GET" && req.method != "HEAD" {
+        return resp_error(405u16, "method_not_allowed", "Method not allowed")
+    }
+    if req.path.contains("..") || req.path.contains("\\") || req.path.contains("//") {
+        return resp_error(400u16, "bad_path", "Invalid path")
+    }
+    let target: str = if req.path == "/" {
+        "/index.html"
+    } else if req.path.starts_with("/assets/") || req.path.starts_with("/favicon") || req.path.starts_with("/robots") || has_dot(req.path) {
+        req.path
+    } else {
+        "/index.html"
+    }
+    let rel: str = if target.starts_with("/") { target[1u64..target.len()].clone() } else { target.clone() }
+    let file_path = std.path.join(app.ui_dir, rel)
+    let data = try {
+        std.sys.Fs.read_regular_bounded(file_path, 8388608u64)?
+    } catch {
+        std.sys.IoError { .. } => return resp_error(404u16, "not_found", "Not found"),
+    }
+    let ct = content_type_for(target)
+    let r = resp_bytes(200u16, ct, move data)
+    if target == "/index.html" {
+        r.cache_control = "no-cache"
+        r.csp = true
+    } else if target.starts_with("/assets/") {
+        r.cache_control = "public, max-age=31536000, immutable"
+    } else {
+        r.cache_control = "public, max-age=3600"
+    }
+    r
+}
+
+// ---- router ----
+
+fn origin_ok(app: App, req: HttpReq) -> bool {
+    if req.h_origin.len() == 0u64 || app.allowed_origins.len() == 0u64 {
+        return true
+    }
+    for i in 0..app.allowed_origins.len() {
+        if req.h_origin == app.allowed_origins[i] {
+            return true
+        }
+    }
+    false
+}
+
+fn handle_request(mut app: App, req: HttpReq, body: [u8]) -> Resp needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let now = now_secs()
+    prune_expired(mut app, now)
+    if !req.path.starts_with("/api/") {
+        return handle_static(app, req)
+    }
+    if req.method == "POST" || req.method == "PUT" || req.method == "PATCH" || req.method == "DELETE" {
+        if !origin_ok(app, req) {
+            return resp_error(403u16, "origin_failed", "Origin not allowed")
+        }
+    }
+    if req.path == "/api/health" && req.method == "GET" {
+        return handle_health()
+    }
+    if req.path == "/api/status" && req.method == "GET" {
+        return handle_status(app)
+    }
+    if req.path == "/api/auth/register" && req.method == "POST" {
+        return handle_register(mut app, req, body, now)
+    }
+    if req.path == "/api/auth/login" && req.method == "POST" {
+        return handle_login(mut app, req, body, now)
+    }
+    if req.path == "/api/auth/logout" && req.method == "POST" {
+        return handle_logout(mut app, req, now)
+    }
+    if req.path == "/api/auth/me" && req.method == "GET" {
+        return handle_me(mut app, req, now)
+    }
+    if req.path == "/api/auth/password" && req.method == "POST" {
+        return handle_password(mut app, req, body, now)
+    }
+    if req.path == "/api/devices" && req.method == "GET" {
+        return handle_devices_list(mut app, req, now)
+    }
+    if req.path == "/api/devices/pairing" && req.method == "POST" {
+        return handle_pairing_create(mut app, req, now)
+    }
+    if req.path == "/api/admin/invites" {
+        return resp_error(403u16, "single_user", "This server has a single login and does not use invites")
+    }
+    if req.path == "/api/admin/audit" && req.method == "GET" {
+        return handle_audit_list(mut app, req, now)
+    }
+    if req.path == "/api/agent/pair" && req.method == "POST" {
+        return handle_agent_pair(mut app, req, body, now)
+    }
+    if req.path == "/api/agent/frame" && req.method == "POST" {
+        return handle_agent_frame(mut app, req, body, now)
+    }
+    if req.path.starts_with("/api/devices/") {
+        let prefix_len = 13u64
+        let rest = req.path[prefix_len..req.path.len()]
+        let slash = std.text.find_byte_in(rest, 0u64, rest.len(), 47u8)
+        let did: str = if slash < rest.len() { rest[0u64..slash].clone() } else { rest.clone() }
+        let suffix: str = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "" }
+        if did.len() == 0u64 {
+            return resp_error(404u16, "not_found", "Not found")
+        }
+        if suffix == "/frame" && req.method == "GET" {
+            return handle_frame_get(mut app, req, did, now)
+        }
+        if suffix == "/input" && req.method == "POST" {
+            return handle_input(mut app, req, body, did, now)
+        }
+        if suffix.len() == 0u64 && req.method == "DELETE" {
+            return handle_device_delete(mut app, req, did, now)
+        }
+        return resp_error(405u16, "method_not_allowed", "Method not allowed")
+    }
+    resp_error(404u16, "not_found", "Not found")
+}

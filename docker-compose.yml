@@ -1,0 +1,30 @@
+services:
+  grace:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: grace:latest
+    container_name: grace
+    restart: unless-stopped
+    user: "1000:1000"
+    ports:
+      - "8790:8080"
+    environment:
+      GRACE_DATA_DIR: /data
+      GRACE_UI_DIR: /app/ui/dist
+      PORT: "8080"
+    volumes:
+      - ./data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s

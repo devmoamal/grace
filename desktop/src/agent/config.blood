@@ -1,0 +1,159 @@
+/// Saved agent configuration. The token is stored in `config.json` with mode 0600 on Unix and
+/// is never written to stdout, stderr, or logs.
+namespace agent
+
+pub struct Config {
+    pub server: str
+    pub token: str
+    pub device_id: str
+    pub name: str
+}
+
+/// A configuration error with a short human-readable description.
+pub struct ConfigError {
+    pub message: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct StoredConfig {
+    server: str
+    token: str
+    device_id: str
+    name: str
+}
+
+/// Resolves the config file path:
+/// - Unix: `$XDG_CONFIG_HOME/grace-agent/config.json`, else `$HOME/.config/grace-agent/config.json`.
+/// - Windows: `%APPDATA%/grace-agent/config.json`, falling back to `$HOME/.config/...`.
+pub fn config_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if std.os.windows() {
+        let appdata = std.sys.Env.var("APPDATA") ?? ""
+        let base = if appdata.len() > 0 {
+            appdata
+        } else if home.len() > 0 {
+            std.path.join(home, ".config")
+        } else {
+            "."
+        }
+        std.path.join(std.path.join(base, "grace-agent"), "config.json")
+    } else {
+        let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+        let base = if xdg.len() > 0 {
+            xdg
+        } else if home.len() > 0 {
+            std.path.join(home, ".config")
+        } else {
+            "."
+        }
+        std.path.join(std.path.join(base, "grace-agent"), "config.json")
+    }
+}
+
+/// Parses a saved config JSON object. Requires `server`, `token` and `deviceId`.
+pub fn parse_config(text: str) -> Config fails { ConfigError } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    try {
+        let server = config_field(root, "server")?
+        let token = config_field(root, "token")?
+        let device_id = config_field(root, "deviceId")?
+        let name = match root.get_field("name")? {
+            .Some(cur) => cur.as_str()?,
+            .None => "My Computer",
+        }
+        Config { server: server, token: token, device_id: device_id, name: if name.len() == 0 { "My Computer" } else { name } }
+    } catch {
+        std.json.Bad { .. } => fail ConfigError { message: "config file is not valid JSON or has fields of the wrong type" },
+        _ => ?,
+    }
+}
+
+/// Serializes a config to JSON (`server`, `token`, `deviceId`, `name`).
+pub fn encode_config(cfg: Config) -> str {
+    std.json.encode(StoredConfig {
+        server: cfg.server.clone(),
+        token: cfg.token.clone(),
+        device_id: cfg.device_id.clone(),
+        name: cfg.name.clone(),
+    })
+}
+
+/// Writes the config atomically with mode 0600, creating the parent directory if needed.
+pub fn save_config(path: str, cfg: Config) -> () needs { std.sys.Fs } fails { ConfigError } {
+    let text = encode_config(cfg)
+    let bytes = std.bytes.of_str(text)
+    let dir = std.path.parent(path) ?? "."
+    try {
+        ensure_config_dir(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "cannot create config directory '$dir'" },
+    }
+    let file = try {
+        std.sys.AtomicFile.create(path, 0o600)?
+    } catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "cannot create config file '$path'" },
+    }
+    let written: bool = try {
+        std.sys.AtomicFile.write_all(file, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !written {
+        std.sys.AtomicFile.abort(move file)
+        fail ConfigError { message: "cannot write config file '$path'" }
+    }
+    try {
+        std.sys.AtomicFile.commit(move file)?
+    } catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "cannot save config file '$path'" },
+    }
+}
+
+/// Loads the config if present. Returns `.None` when the file does not exist.
+pub fn load_config(path: str) -> Option<Config> needs { std.sys.Fs } fails { ConfigError, std.sys.IoError } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return .None
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => fail ConfigError { message: "config file '$path' is not valid UTF-8" },
+        _ => ?,
+    }
+    .Some(parse_config(text)?)
+}
+
+/// Creates the config directory if missing. On Unix the leaf directory is created with mode
+/// 0700 (existing directories and missing parents keep their normal modes).
+priv fn ensure_config_dir(dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir) ?? false {
+        return
+    }
+    if std.os.windows() {
+        std.sys.Fs.make_dir_all(dir)?
+        return
+    }
+    let parent = std.path.parent(dir) ?? "."
+    std.sys.Fs.make_dir_all(parent)?
+    let created: bool = try {
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !created {
+        // Another process may have created it between exists() and create_dir_mode(); succeed
+        // when the directory is there now and otherwise surface make_dir_all's real error.
+        std.sys.Fs.make_dir_all(dir)?
+    }
+}
+
+priv fn config_field(root: std.json.Cursor, key: str) -> str fails { ConfigError, std.json.Bad } {
+    match root.get_field(key)? {
+        .Some(cur) => cur.as_str()?,
+        .None => fail ConfigError { message: "config file is missing field '$key'" },
+    }
+}

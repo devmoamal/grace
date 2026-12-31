@@ -1,0 +1,49 @@
+/// Pure policies for the `run` loop: adaptive capture settings when the server rejects an
+/// oversized frame (HTTP 413 or a JPEG that does not fit the 2 MiB buffer), and small capped
+/// exponential backoff for consecutive network/HTTP failures.
+namespace agent
+
+/// Lowest JPEG quality the agent will step down to on repeated oversized frames.
+pub const MIN_ADAPTIVE_QUALITY: u64 = 40
+
+/// Quality reduction per oversized-frame rejection.
+pub const QUALITY_STEP: u64 = 15
+
+/// Lowest capture width the agent will step down to.
+pub const MIN_ADAPTIVE_WIDTH: u64 = 640
+
+/// Each width reduction keeps this fraction of the previous width (3/4).
+pub const WIDTH_STEP_DEN: u64 = 4
+
+/// Longest backoff between retries of a failing request.
+pub const MAX_RETRY_SECS: u64 = 8
+
+/// Heartbeats sent before probing capture again after an oversized frame at minimum settings.
+pub const HEARTBEAT_PROBE_EVERY: u64 = 30
+
+/// Next lower capture settings after a 413 or oversized capture: lower quality first down to
+/// `MIN_ADAPTIVE_QUALITY`, then width by 3/4 down to `MIN_ADAPTIVE_WIDTH`. Returns `.None`
+/// when the adaptive floor is already reached.
+pub fn shrink_after_413(max_width: u64, quality: u64) -> Option<(u64, u64)> {
+    if quality > MIN_ADAPTIVE_QUALITY {
+        let reduced = if quality - QUALITY_STEP < MIN_ADAPTIVE_QUALITY {
+            MIN_ADAPTIVE_QUALITY
+        } else {
+            quality - QUALITY_STEP
+        }
+        .Some((max_width, reduced))
+    } else if max_width > MIN_ADAPTIVE_WIDTH {
+        let reduced = std.num.max(max_width - max_width / WIDTH_STEP_DEN, MIN_ADAPTIVE_WIDTH)
+        .Some((reduced, quality))
+    } else {
+        .None
+    }
+}
+
+/// Backoff in seconds after `failures` consecutive network/HTTP/protocol failures:
+/// 1, 2, 4, 8, 8, ... (a first failure waits 1 second; 0 failures also maps to 1).
+pub fn retry_delay_secs(failures: u64) -> i64 {
+    let step = if failures <= 1 { 0 } else { std.num.min(failures - 1, 3) }
+    let seconds = std.num.min(1 << step, MAX_RETRY_SECS)
+    seconds.to_i64()
+}

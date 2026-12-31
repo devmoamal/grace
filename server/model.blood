@@ -1,0 +1,562 @@
+/// Data model, crypto helpers, validation and atomic JSON persistence for Grace.
+namespace server
+
+@derive(std.Json)
+struct User {
+    id: str,
+    username: str,
+    password_hash: str,
+    role: str,
+    created_at: i64,
+}
+
+@derive(std.Json)
+struct Session {
+    token_hash: str,
+    user_id: str,
+    csrf: str,
+    created_at: i64,
+    expires_at: i64,
+    last_seen: i64,
+}
+
+@derive(std.Json)
+struct Invite {
+    id: str,
+    code_hash: str,
+    created_by: str,
+    created_at: i64,
+    expires_at: i64,
+    used_at: i64,
+    used_by: str,
+}
+
+@derive(std.Json)
+struct Device {
+    id: str,
+    name: str,
+    os: str,
+    token_hash: str,
+    created_at: i64,
+    last_seen: i64,
+    owner_id: str,
+}
+
+@derive(std.Json)
+struct AuditEvent {
+    at: i64,
+    username: str,
+    action: str,
+    detail: str,
+}
+
+@derive(std.Json)
+struct PairingCode {
+    code_hash: str,
+    created_by: str,
+    expires_at: i64,
+}
+
+@derive(std.Json)
+struct Persisted {
+    version: u64,
+    users: Vec<User>,
+    sessions: Vec<Session>,
+    invites: Vec<Invite>,
+    devices: Vec<Device>,
+    pairings: Vec<PairingCode>,
+    audit: Vec<AuditEvent>,
+}
+
+struct FrameBuffer {
+    device_id: str,
+    jpeg: std.bytes.Bytes,
+    seq: u64,
+    width: u64,
+    height: u64,
+}
+
+@derive(Copy)
+struct Command {
+    t: u8,
+    a: u8,
+    x: i64,
+    y: i64,
+    b: u8,
+    d: i64,
+    c: i64,
+}
+
+struct CommandQueue {
+    device_id: str,
+    items: Vec<Command>,
+}
+
+struct Attempt {
+    key: str,
+    window_start: i64,
+    window_secs: i64,
+    max_fails: u64,
+    fails: u64,
+}
+
+struct App {
+    data_path: str,
+    data_dir: str,
+    ui_dir: str,
+    secure_cookie: bool,
+    p: Persisted,
+    frames: Vec<FrameBuffer>,
+    queues: Vec<CommandQueue>,
+    attempts: Vec<Attempt>,
+    allowed_origins: Vec<str>,
+}
+
+fn split_csv(raw: str) -> Vec<str> {
+    let out = Vec.with_capacity(4u64)
+    let parts = raw.split(",")
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if item.len() > 0u64 {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+const SESSION_TTL_SECS: i64 = 43200
+const SESSION_IDLE_SECS: i64 = 1800
+const PAIR_TTL_SECS: i64 = 300
+const ONLINE_WINDOW_SECS: i64 = 10
+const MAX_DEVICES: u64 = 64
+const MAX_AUTH_WORK_PER_MIN: u64 = 30
+const ARGON_MEM_KIB: u32 = 19456
+const ARGON_ITERS: u32 = 2
+const ARGON_LANES: u32 = 1
+const CODE_ALPHABET: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+fn empty_state() -> Persisted {
+    Persisted {
+        version: 1
+        users: []
+        sessions: []
+        invites: []
+        devices: []
+        pairings: []
+        audit: []
+    }
+}
+
+fn now_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+fn rand_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    std.sys.Random.bytes(n)?
+}
+
+fn rand_hex(n_bytes: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bs = std.sys.Random.bytes(n_bytes)?
+    std.enc.hex_str(bs.view_of())
+}
+
+/// Random grouped code using an unambiguous uppercase alphabet. `groups` groups of `group_len`.
+fn rand_code(groups: u64, group_len: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let total = groups * group_len
+    let bs = std.sys.Random.bytes(total)?
+    let out = ""
+    for i in 0..total {
+        if i > 0 && i % group_len == 0 {
+            out.push("-")
+        }
+        let idx = bs[i].to_u64() % 32u64
+        let ch = CODE_ALPHABET.byte(idx)
+        if ch < 128u8 {
+            out.push_byte(ch)
+        }
+    }
+    out
+}
+
+fn new_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    rand_hex(12)?
+}
+
+fn hash_token(token: str) -> str {
+    let b = std.bytes.of_str(token)
+    std.enc.hex_32(std.crypto.sha256(b.view_of()))
+}
+
+/// Constant-time string equality for equal-length secrets.
+fn ct_eq_str(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let av = std.bytes.of_str(a)
+    let bv = std.bytes.of_str(b)
+    std.crypto.ct_eq(av.view_of(), bv.view_of())
+}
+
+fn hash_password(password: str) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.Argon2Error } {
+    let salt = std.sys.Random.bytes(16)?
+    let pw = std.bytes.of_str(password)
+    let digest = std.crypto.argon2id(pw.view_of(), salt.view_of(), ARGON_MEM_KIB, ARGON_ITERS, ARGON_LANES, 32u64)?
+    let out = "argon2id$$v=19$$m=19456,t=2,p=1$$"
+    out.push(std.enc.hex_str(salt.view_of()))
+    out.push("$$")
+    out.push(std.enc.hex_str(digest.view_of()))
+    out
+}
+
+fn verify_password(password: str, stored: str) -> bool {
+    let parts = stored.split("$$")
+    if parts.len() != 5 {
+        return false
+    }
+    if parts[0] != "argon2id" || parts[1] != "v=19" || parts[2] != "m=19456,t=2,p=1" {
+        return false
+    }
+    let salt = try {
+        std.enc.hex_decode_vec(parts[3])?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    let want = try {
+        std.enc.hex_decode_vec(parts[4])?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    if want.len() != 32u64 {
+        return false
+    }
+    let pw = std.bytes.of_str(password)
+    let got = try {
+        std.crypto.argon2id(pw.view_of(), salt.view_of(), ARGON_MEM_KIB, ARGON_ITERS, ARGON_LANES, 32u64)?
+    } catch {
+        _ => return false,
+    }
+    std.crypto.ct_eq(got.view_of(), want.view_of())
+}
+
+fn valid_username(username: str) -> bool {
+    let n = username.len()
+    if n < 3u64 || n > 32u64 {
+        return false
+    }
+    let first = username.byte(0)
+    if first < 'a' || first > 'z' {
+        return false
+    }
+    for i in 0..n {
+        let b = username.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_password(password: str) -> bool {
+    let n = password.len()
+    if n < 12u64 || n > 256u64 {
+        return false
+    }
+    let lower = false
+    let upper = false
+    let digit = false
+    let other = false
+    for i in 0..n {
+        let b = password.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return false
+        }
+        if b >= 'a' && b <= 'z' {
+            lower = true
+        } else if b >= 'A' && b <= 'Z' {
+            upper = true
+        } else if b >= '0' && b <= '9' {
+            digit = true
+        } else {
+            other = true
+        }
+    }
+    let kinds: u64 = (if lower { 1u64 } else { 0u64 }) + (if upper { 1u64 } else { 0u64 }) + (if digit { 1u64 } else { 0u64 }) + (if other { 1u64 } else { 0u64 })
+    kinds >= 3u64
+}
+
+/// Trim, limit, and strip control characters from a display name (ASCII-safe).
+fn clean_label(raw: str, max_len: u64) -> str {
+    let out = ""
+    let trimmed = raw.trim()
+    for i in 0..trimmed.len() {
+        if out.len() >= max_len {
+            break
+        }
+        let b = trimmed.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            continue
+        }
+        if b < 128u8 {
+            out.push_byte(b)
+        } else {
+            out.push("?")
+        }
+    }
+    out.trim()
+}
+
+/// Uppercase letters/digits only, so users may type dashes or lowercase.
+fn normalize_code(raw: str) -> str {
+    let out = ""
+    let trimmed = raw.trim()
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '-' || b == ' ' || b == '\t' {
+            continue
+        }
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else if (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+fn valid_os(os: str) -> bool {
+    os == "linux" || os == "macos" || os == "windows"
+}
+
+fn find_user_idx(app: App, username: str) -> Option<u64> {
+    for i in 0..app.p.users.len() {
+        if app.p.users[i].username == username {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_user_by_id(app: App, id: str) -> Option<u64> {
+    for i in 0..app.p.users.len() {
+        if app.p.users[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_session_idx(app: App, token_hash: str) -> Option<u64> {
+    for i in 0..app.p.sessions.len() {
+        if app.p.sessions[i].token_hash == token_hash {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_device_idx(app: App, id: str) -> Option<u64> {
+    for i in 0..app.p.devices.len() {
+        if app.p.devices[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_device_by_token(app: App, token_hash: str) -> Option<u64> {
+    for i in 0..app.p.devices.len() {
+        if app.p.devices[i].token_hash == token_hash {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_invite_by_hash(app: App, code_hash: str) -> Option<u64> {
+    for i in 0..app.p.invites.len() {
+        if app.p.invites[i].code_hash == code_hash {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_pairing_by_hash(app: App, code_hash: str) -> Option<u64> {
+    for i in 0..app.p.pairings.len() {
+        if app.p.pairings[i].code_hash == code_hash {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_frame_idx(app: App, device_id: str) -> Option<u64> {
+    for i in 0..app.frames.len() {
+        if app.frames[i].device_id == device_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_queue_idx(app: App, device_id: str) -> Option<u64> {
+    for i in 0..app.queues.len() {
+        if app.queues[i].device_id == device_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn is_online(device: Device, now: i64) -> bool {
+    device.last_seen > 0 && now - device.last_seen <= ONLINE_WINDOW_SECS
+}
+
+fn add_audit(mut app: App, username: str, action: str, detail: str, now: i64) {
+    app.p.audit.push(AuditEvent { at: now, username: username.clone(), action: action.clone(), detail: detail.clone() })
+    if app.p.audit.len() > 500u64 {
+        std.Vec.drop_front(mut app.p.audit, 1u64)
+    }
+}
+
+fn username_of(app: App, user_id: str) -> str {
+    if find_user_by_id(app, user_id) is .Some(idx) {
+        return app.p.users[idx].username.clone()
+    }
+    "unknown"
+}
+
+// ---- rate limiting (in-memory, per key) ----
+
+fn attempt_blocked(app: App, key: str, now: i64) -> bool {
+    for i in 0..app.attempts.len() {
+        if app.attempts[i].key == key && now - app.attempts[i].window_start < app.attempts[i].window_secs && app.attempts[i].fails >= app.attempts[i].max_fails {
+            return true
+        }
+    }
+    false
+}
+
+fn record_failure(mut app: App, key: str, window_secs: i64, max_fails: u64, now: i64) {
+    for i in 0..app.attempts.len() {
+        if app.attempts[i].key == key {
+            if now - app.attempts[i].window_start >= app.attempts[i].window_secs {
+                app.attempts[i].window_start = now
+                app.attempts[i].window_secs = window_secs
+                app.attempts[i].max_fails = max_fails
+                app.attempts[i].fails = 1u64
+            } else {
+                app.attempts[i].fails += 1u64
+            }
+            return
+        }
+    }
+    if app.attempts.len() > 1000u64 {
+        std.Vec.drop_front(mut app.attempts, 1u64)
+    }
+    app.attempts.push(Attempt { key: key.clone(), window_start: now, window_secs: window_secs, max_fails: max_fails, fails: 1u64 })
+}
+
+fn clear_failures(mut app: App, key: str) {
+    let keep = Vec.with_capacity(app.attempts.len())
+    for i in 0..app.attempts.len() {
+        if app.attempts[i].key != key {
+            keep.push(Attempt {
+                key: app.attempts[i].key.clone()
+                window_start: app.attempts[i].window_start
+                window_secs: app.attempts[i].window_secs
+                max_fails: app.attempts[i].max_fails
+                fails: app.attempts[i].fails
+            })
+        }
+    }
+    app.attempts = keep
+}
+
+// ---- persistence ----
+
+fn load_state(data_path: str) -> Option<Persisted> needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(data_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !exists {
+        return .Some(empty_state())
+    }
+    let text = try {
+        std.sys.Fs.read_text(data_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let parsed: Persisted = try {
+        std.json.decode<Persisted>(text)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(parsed)
+}
+
+fn persist(app: App) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if app.data_path.len() == 0 {
+        return
+    }
+    std.sys.Fs.make_dir_all(app.data_dir)?
+    let js = std.json.encode(app.p)
+    let bytes = std.bytes.of_str(js)
+    let file = std.sys.AtomicFile.create(app.data_path, 0o600)?
+    let written: bool = try {
+        std.sys.AtomicFile.write_all(file, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !written {
+        std.sys.AtomicFile.abort(move file)
+        fail std.sys.io(std.sys.IoKind.Invalid, app.data_path)
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move file, std.os.SyncMode.Stable)?
+    } catch {
+        std.sys.IoError { .. } => fail std.sys.io(std.sys.IoKind.Invalid, app.data_path),
+    }
+}
+
+fn save_state(app: App) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        persist(app)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("grace: warning: could not persist state"),
+    }
+}
+
+/// Remove expired sessions and pairing codes, keeping state bounded.
+fn prune_expired(mut app: App, now: i64) {
+    let keep_sessions = Vec.with_capacity(app.p.sessions.len())
+    for i in 0..app.p.sessions.len() {
+        if app.p.sessions[i].expires_at > now && now - app.p.sessions[i].last_seen <= SESSION_IDLE_SECS {
+            keep_sessions.push(Session {
+                token_hash: app.p.sessions[i].token_hash.clone()
+                user_id: app.p.sessions[i].user_id.clone()
+                csrf: app.p.sessions[i].csrf.clone()
+                created_at: app.p.sessions[i].created_at
+                expires_at: app.p.sessions[i].expires_at
+                last_seen: app.p.sessions[i].last_seen
+            })
+        }
+    }
+    app.p.sessions = keep_sessions
+    let keep_pairings = Vec.with_capacity(app.p.pairings.len())
+    for i in 0..app.p.pairings.len() {
+        if app.p.pairings[i].expires_at > now {
+            keep_pairings.push(PairingCode {
+                code_hash: app.p.pairings[i].code_hash.clone()
+                created_by: app.p.pairings[i].created_by.clone()
+                expires_at: app.p.pairings[i].expires_at
+            })
+        }
+    }
+    app.p.pairings = keep_pairings
+}

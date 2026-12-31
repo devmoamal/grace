@@ -1,0 +1,163 @@
+/// Wire protocol helpers for the Grace desktop agent: request bodies, response parsing and
+/// error message extraction. Everything here is pure so it can be unit tested without a server.
+namespace agent
+
+/// Agent version reported when pairing and in the User-Agent header.
+pub const VERSION: str = "1.0.0"
+
+/// Default computer name used when `--name` is not given and no config exists.
+pub const DEFAULT_NAME: str = "My Computer"
+
+/// A protocol error with a short human-readable description.
+pub struct ProtocolError {
+    pub message: str,
+}
+
+@derive(std.Json)
+priv struct PairBody {
+    code: str
+    name: str
+    os: str
+    version: str
+}
+
+/// Maps the Blood target OS to the wire value expected by `/api/agent/pair`.
+pub fn os_name(os: std.os.Os) -> str {
+    match os {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        .Wasm => "wasm",
+    }
+}
+
+/// OS name of the binary being built.
+pub fn current_os() -> str {
+    os_name(std.os.target())
+}
+
+/// Values sent to `POST /api/agent/pair`.
+pub struct PairRequest {
+    pub code: str
+    pub name: str
+    pub os: str
+    pub version: str
+}
+
+/// JSON body for `POST /api/agent/pair`.
+pub fn pair_body(req: PairRequest) -> str {
+    std.json.encode(PairBody {
+        code: req.code.clone(),
+        name: req.name.clone(),
+        os: req.os.clone(),
+        version: req.version.clone(),
+    })
+}
+
+/// Parsed `POST /api/agent/pair` success response. `token` is a secret: never print it.
+pub struct PairResponse {
+    pub device_id: str
+    pub token: str
+    pub server_name: str
+}
+
+pub fn parse_pair_response(text: str) -> PairResponse fails { ProtocolError } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    try {
+        let device_id = required_str(root, "deviceId")?
+        let token = required_str(root, "token")?
+        let server_name: str = match optional_str(root, "serverName")? { .Some(v) => v, .None => "Grace" }
+        PairResponse { device_id: device_id, token: token, server_name: server_name }
+    } catch {
+        std.json.Bad { .. } => fail ProtocolError { message: "server returned an unexpected pairing response" },
+        _ => ?,
+    }
+}
+
+/// One remote input command from the server. Mouse uses `a`, `x`, `y`, `b`, `d`; key uses `a`, `c`.
+@derive(Copy, Eq)
+pub enum Command {
+    Mouse { a: i64, x: i64, y: i64, b: i64, d: i64 }
+    Key { a: i64, c: i64 }
+}
+
+/// Parsed `POST /api/agent/frame` response.
+pub struct FrameResponse {
+    pub seq: u64
+    pub commands: Vec<Command>
+}
+
+/// Parses `{ "ok": true, "seq": N, "commands": [...] }`. Unknown command types are ignored so a
+/// newer server can add fields or event kinds without breaking older agents.
+pub fn parse_frame_response(text: str) -> FrameResponse fails { ProtocolError } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    try {
+        let seq = root.u64_or("seq", 0)?
+        let commands: Vec<Command> = []
+        match root.get_field("commands")? {
+            .Some(arr) => {
+                let it = arr
+                while it.next_elem()? is .Some(el) {
+                    match parse_command(el)? {
+                        .Some(cmd) => commands.push(move cmd),
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        FrameResponse { seq: seq, commands: commands }
+    } catch {
+        std.json.Bad { .. } => fail ProtocolError { message: "server returned an unexpected frame response" },
+    }
+}
+
+/// Extracts `error.message` from an API error body, or `None` when the body is not JSON.
+pub fn parse_error_message(text: str) -> Option<str> {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    try {
+        match root.get_field("error")? {
+            .Some(err) => match err.get_field("message")? {
+                .Some(msg) => .Some(msg.as_str()?),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Parses one command object. Returns `None` for unknown `t` values.
+pub fn parse_command(el: std.json.Cursor) -> Option<Command> fails { std.json.Bad } {
+    match el.i64_or("t", -1)? {
+        0 => .Some(Command.Mouse {
+            a: el.i64_or("a", 0)?,
+            x: el.i64_or("x", 0)?,
+            y: el.i64_or("y", 0)?,
+            b: el.i64_or("b", 0)?,
+            d: el.i64_or("d", 0)?,
+        }),
+        1 => .Some(Command.Key { a: el.i64_or("a", 0)?, c: el.i64_or("c", 0)? }),
+        _ => .None,
+    }
+}
+
+/// Reads a required string field or fails with a message naming the field.
+priv fn required_str(root: std.json.Cursor, key: str) -> str fails { ProtocolError, std.json.Bad } {
+    match root.get_field(key)? {
+        .Some(cur) => cur.as_str()?,
+        .None => fail ProtocolError { message: "server response is missing field '$key'" },
+    }
+}
+
+/// Reads an optional string field, treating a missing field or null as absent.
+priv fn optional_str(root: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    match root.get_field(key)? {
+        .Some(cur) => if cur.kind()? is .Null { .None } else { .Some(cur.as_str()?) },
+        .None => .None,
+    }
+}

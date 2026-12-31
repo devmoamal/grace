@@ -1,0 +1,103 @@
+namespace agent
+
+priv fn cfg_test_err(text: str) -> str {
+    match (try parse_config(text)).err() {
+        .Some(e) => e.message.clone(),
+        .None => "",
+    }
+}
+
+test "parse_config reads all fields" {
+    let c = parse_config("{\"server\":\"http://127.0.0.1:8787\",\"token\":\"tok-1\",\"deviceId\":\"dev-9\",\"name\":\"Office PC\"}")?
+    assert c.server == "http://127.0.0.1:8787"
+    assert c.token == "tok-1"
+    assert c.device_id == "dev-9"
+    assert c.name == "Office PC"
+}
+
+test "parse_config defaults a missing or empty name" {
+    let a = parse_config("{\"server\":\"http://h\",\"token\":\"t\",\"deviceId\":\"d\"}")?
+    assert a.name == "My Computer"
+    let b = parse_config("{\"server\":\"http://h\",\"token\":\"t\",\"deviceId\":\"d\",\"name\":\"\"}")?
+    assert b.name == "My Computer"
+}
+
+test "parse_config rejects missing or malformed fields" {
+    assert cfg_test_err("not json").contains("not valid JSON")
+    assert cfg_test_err("{}").contains("server")
+    assert cfg_test_err("{\"server\":\"http://h\"}").contains("token")
+    assert cfg_test_err("{\"server\":\"http://h\",\"token\":\"t\"}").contains("deviceId")
+    assert cfg_test_err("{\"server\":5,\"token\":\"t\",\"deviceId\":\"d\"}").contains("not valid JSON")
+}
+
+test "encode_config writes the wire field names and round trips" {
+    let text = encode_config(Config {
+        server: "http://127.0.0.1:8787",
+        token: "tok-\"quoted\"-1",
+        device_id: "dev-9",
+        name: "Office \"PC\"",
+    })
+    assert text.contains("\"server\":\"http://127.0.0.1:8787\"")
+    assert text.contains("\"deviceId\":\"dev-9\"")
+    assert text.starts_with("{")
+    assert text.ends_with("}")
+    let back = parse_config(text)?
+    assert back.server == "http://127.0.0.1:8787"
+    assert back.token == "tok-\"quoted\"-1"
+    assert back.device_id == "dev-9"
+    assert back.name == "Office \"PC\""
+}
+
+test "save_config and load_config round trip on disk with 0600 mode" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("grace-agent-test")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.path.join(dir.path(), "nested"), "config.json")
+        assert load_config(path)?.is_none()
+        let cfg = Config {
+            server: "http://127.0.0.1:8787",
+            token: "tok-roundtrip",
+            device_id: "dev-42",
+            name: "Box",
+        }
+        save_config(path, cfg)?
+        let loaded = load_config(path)?
+        match loaded {
+            .Some(c) => {
+                assert c.server == "http://127.0.0.1:8787"
+                assert c.token == "tok-roundtrip"
+                assert c.device_id == "dev-42"
+                assert c.name == "Box"
+            },
+            .None => assert false,
+        }
+        if !std.os.windows() {
+            let st = std.sys.Fs.stat(path)?
+            assert st.mode & 0o777 == 0o600
+            // A newly created config directory is owner-only (0700).
+            let dir_st = std.sys.Fs.stat(std.path.parent(path) ?? ".")?
+            assert dir_st.mode & 0o777 == 0o700
+        }
+        // Overwriting keeps the file readable with the new contents.
+        let cfg2 = Config {
+            server: "http://127.0.0.1:9999",
+            token: "tok-two",
+            device_id: "dev-42",
+            name: "Box 2",
+        }
+        save_config(path, cfg2)?
+        if !std.os.windows() {
+            // Overwriting also leaves the file at 0600 (atomic replace with a 0600 temp file).
+            let st2 = std.sys.Fs.stat(path)?
+            assert st2.mode & 0o777 == 0o600
+        }
+        match load_config(path)? {
+            .Some(c) => {
+                assert c.server == "http://127.0.0.1:9999"
+                assert c.token == "tok-two"
+                assert c.name == "Box 2"
+            },
+            .None => assert false,
+        }
+    }
+}

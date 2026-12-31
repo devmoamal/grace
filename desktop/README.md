@@ -1,0 +1,284 @@
+# Grace desktop agent (`grace-agent`)
+
+Native desktop agent for **Grace**, written in [Blood](https://github.com/anomalyco/blood)
+with small C platform shims. It pairs a computer with a Grace server, captures the primary
+display as JPEG frames, POSTs them to the server, and executes mouse/keyboard commands that the
+server returns in each frame response.
+
+The agent only makes **outbound** HTTP connections. It never listens on a port.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `package.blood` | Blood package `grace_desktop`, entry `agent.main`, `ffi` symbols and per-OS `Link` entries for the C shims |
+| `src/agent/main.blood` | Entry point and the `pair` / `run` / `status` flows (capture loop, pacing, command injection, logging) |
+| `src/agent/cli.blood` | Pure CLI parsing, pairing-code normalization, defaults/clamps, usage text |
+| `src/agent/config.blood` | Config path resolution, JSON config parsing/encoding, atomic 0600 save, 0700 directory creation on Unix, load |
+| `src/agent/protocol.blood` | Pure API wire helpers: pair request body, pair/frame response parsing, error-message extraction |
+| `src/agent/http.blood` | Minimal HTTP/1.1 client over `std.sys.Net` + `std.sys.Dns` + `std.sys.Poll` (non-blocking socket with bounded connect/send/receive deadlines, URL validation, response/chunked decoding) |
+| `src/agent/policy.blood` | Pure policies: adaptive quality/width reduction on oversized frames (413 / buffer cap) and capped retry backoff |
+| `src/agent/platform.blood` | `extern service Platform` declaration for the C ABI and packed screen-size helpers |
+| `src/agent/*_tests.blood` | Unit tests for the pure helpers, plus a real-filesystem config round-trip test |
+| `platform/` | Native C shims and `grace_platform.h` (maintained with the platform work; see `platform/LINKING.md`) |
+| `scripts/build-linux.sh` | Build `dist/grace-agent-linux` on Linux |
+| `scripts/build-macos.sh` | Build `dist/grace-agent-macos-<arch>` on macOS |
+| `scripts/build-windows.ps1` | Build `dist\grace-agent-windows-<arch>.exe` on Windows (PowerShell 7) |
+| `dist/` | Build output |
+
+## Architecture
+
+```
+ grace-agent (Blood binary)
+ ├─ cli.blood        parse argv -> Action (Pair / Run / Status / Help / Version)
+ ├─ config.blood     ~/.config/grace-agent/config.json (dir 0700, file 0600, JSON)
+ ├─ protocol.blood   JSON request/response encoding and parsing (pure)
+ ├─ http.blood       std.sys.Net / std.sys.Dns / std.sys.Poll -> bounded HTTP/1.1
+ ├─ policy.blood     pure 413 shrink policy and retry backoff
+ └─ platform.blood   extern service Platform
+                          │  C ABI (platform/grace_platform.h)
+                          ▼
+                    platform/linux.c   (X11 + XTest + libjpeg)
+                    platform/macos.c   (CoreGraphics + ImageIO + ApplicationServices)
+                    platform/windows.c (GDI + WIC + SendInput)
+```
+
+* **Blood core** (`src/agent/`): argument parsing, config handling, JSON protocol, HTTP/1.1
+  client, capture pacing, command dispatch. The pure modules have no I/O and are covered by
+  `blood test`.
+* **C platform shims** (`platform/`): expose exactly the five functions from
+  `platform/grace_platform.h`. `package.blood` compiles the shim for the target OS and links
+  `X11`, `Xtst`, `jpeg` on Linux; `ApplicationServices`, `CoreGraphics`, `ImageIO`,
+  `CoreFoundation` on macOS; `user32`, `gdi32`, `ole32`, `windowscodecs`, `uuid` on Windows.
+  The header's `long grace_capture_jpeg(...)` is declared as returning `i32` on the Blood side
+  because C `long` is 32-bit on Windows and 64-bit on Linux/macOS; JPEG lengths (below 2 GiB)
+  and negative error codes fit in the low 32 bits on all three, so the call works everywhere.
+* **No external Blood package dependencies.** The `http` package would pull in TLS and extra
+  packages; the agent only needs two JSON POST endpoints, so a small audited HTTP/1.1 client
+  over `std.sys.Net` is used instead. It sends `Connection: close` and handles
+  `Content-Length`, `Transfer-Encoding: chunked`, and EOF-delimited responses.
+* **Bounded I/O:** connect uses a timeout, then the socket is switched to non-blocking mode and
+  every send/receive is driven by `std.sys.Poll` (readable/writable interest) against one
+  overall 15-second deadline per request (`REQUEST_TIMEOUT_SECS`) that starts before connect and
+  includes send and receive. `EAGAIN`/`EWOULDBLOCK` and `EINTR` are retried until the deadline;
+  a stalled server/proxy produces a clear timeout error ("timed out waiting for server
+  response", "timed out sending request to server", etc.) instead of hanging the loop. Hostname
+  resolution still uses the OS resolver (`std.sys.Dns`), which has its own system timeouts; IP
+  literals and `localhost` skip DNS entirely.
+
+### `run` loop
+
+1. Capture into one 2 MiB byte buffer (`MAX_CAPTURE_BYTES = 2 * 1024 * 1024`, equal to the
+   server's `/api/agent/frame` body limit). The buffer never grows past that limit. If the shim
+   returns `-2` (JPEG does not fit), the agent lowers capture quality/width if possible and
+   sends a 0-byte heartbeat this iteration instead of the oversized frame.
+2. POST the JPEG bytes to `/api/agent/frame` with `Authorization: Bearer <token>`,
+   `Content-Type: image/jpeg`, and (when capture succeeded) `X-Grace-Width` / `X-Grace-Height`
+   from `grace_last_size()`. On capture failure the shims keep the last successful logical
+   size; the agent only reads the size for frames it actually sends, and heartbeats omit the
+   size headers.
+3. Parse `{ "ok": true, "seq": N, "commands": [...] }` and inject each command:
+   * `t == 0` (mouse, `a/x/y/b/d`) -> `Platform.grace_mouse(a, x, y, b, d)`
+   * `t == 1` (key, `a/c`) -> `Platform.grace_key(a, c)`
+   * unknown `t` values are ignored for forward compatibility.
+4. If capture failed, the same POST is still sent with a **0-byte body** as a heartbeat so
+   input commands keep flowing, with a 1-second pause between capture retries.
+5. **HTTP 413 (Payload Too Large):** the agent steps capture quality down (70 → 55 → 40) and
+   then max width down (×3/4, minimum 640) so the next frame is smaller; each adaptive retry
+   pauses 200 ms. If the floor is reached and 413 persists, it switches to 0-byte heartbeats
+   with a 1-second cadence (logging only occasionally), probes capture again every 30
+   heartbeats, and never re-sends the same oversized frame in a tight loop.
+6. `401` prints that the token is invalid and exits `1`. Network errors, timeouts, non-200
+   responses (other than 401/413), and malformed responses print a short message (never
+   headers or the token), then retry with a small capped exponential backoff (1, 2, 4, 8, 8…
+   seconds, reset on a valid 200 frame response).
+7. Frame pacing sleeps the remainder of `1000 / fps` ms using `std.time.Timer` and
+   `std.time.sleep`; there is no busy loop. Status is logged to **stderr** only on the first
+   frame, every 100 frames, capture failures, adaptive/backoff events, and occasional input
+   errors (never per frame).
+
+Backpressure is natural: the agent POSTs one frame and waits for the response (which carries
+the pending commands) before capturing the next.
+
+## Requirements
+
+* **Blood 0.0.19** (`blood` on `PATH`) and **Clang 16+** (or `$BLOOD_CC`).
+* **Linux**: `libx11-dev`, `libxtst-dev`, `libjpeg-dev` (or `libjpeg-turbo8-dev`), an X display
+  (`DISPLAY`; Xorg or Xvfb; pure Wayland works only through XWayland), and the XTEST extension
+  for input injection. Capture uses XGetImage on the root window.
+* **macOS**: macOS 15+ arm64 (Blood's supported target), Xcode Command Line Tools (clang), and
+  the four frameworks listed above. Grant **Screen Recording** (capture) and **Accessibility**
+  (input injection) permissions to the binary or its host terminal in System Settings →
+  Privacy & Security. Run the build on a Mac.
+* **Windows**: Windows 10/11 x64 or arm64, PowerShell 7, Blood's Windows prerequisites (MSVC C++
+  Build Tools, Windows SDK, Clang 16+, `lld-link`), and the system libraries listed above. Run
+  the build on Windows.
+
+## Build
+
+From `desktop/`:
+
+```sh
+# Linux
+scripts/build-linux.sh
+# equivalent: blood build agent.main --release -o dist/grace-agent-linux
+
+# macOS (on a Mac)
+scripts/build-macos.sh        # -> dist/grace-agent-macos-arm64 (or -x86_64)
+
+# Windows (in PowerShell 7 on Windows)
+pwsh -File scripts/build-windows.ps1   # -> dist\grace-agent-windows-x64.exe (or -arm64.exe)
+```
+
+For a faster unoptimized build use `blood build agent.main --dev -o dist/grace-agent-linux`.
+
+**Platform status:** the Linux binary is built and exercised here (unit tests, `--help`, and an
+end-to-end run under Xvfb against a mock Grace server). The macOS and Windows shims have
+**not** been compiled or tested on those operating systems in this environment; build and
+validate them on real macOS/Windows machines (including permission prompts and input
+injection) before shipping.
+
+## Usage
+
+```sh
+# 1. Pair (on the server UI: Devices -> Pair, which shows an 8-character code)
+grace-agent pair --server http://192.168.1.10:8787 --code ABCD-EFGH --name "My Laptop"
+
+# 2. Run the agent (uses the saved server/token; --server/--token override)
+grace-agent run
+grace-agent run --max-width 1600 --quality 75 --fps 12
+
+# Inspect the saved config (never prints the token)
+grace-agent status
+
+grace-agent --help
+grace-agent --version
+```
+
+### Commands and flags
+
+| Command / flag | Meaning |
+|---|---|
+| `pair --server URL --code CODE [--name NAME]` | `POST /api/agent/pair` with `{code, name, os, version}`. The code is normalized (dashes, spaces, tabs/newlines removed; ASCII letters uppercased). `os` is `linux`, `macos`, or `windows` from `std.os.target()`; `version` is `1.0.0`; default name is `My Computer`. On `200` saves `{server, token, deviceId, name}` and prints device id, server, and config path. Server errors print the API's `error.message` and exit `1`. |
+| `run [--server URL] [--token TOKEN] [--name NAME] [--max-width N] [--quality N] [--fps N]` | Runs the capture/execute loop. Missing `--server` / `--token` are loaded from the config file. `--name` is used for log output if no saved name exists. `--max-width` default `1280` (clamped 16–16384), `--quality` default `70` (clamped 1–100), `--fps` default `8` (clamped 1–30). |
+| `status` | Prints config path, server, device id, and name. Never prints the token. |
+| `-h`, `--help`, or no arguments | Prints usage and exits `0`. |
+| `-V`, `--version` | Prints `grace-agent 1.0.0` and exits `0`. |
+
+Options accept both `--flag value` and `--flag=value`. Exit codes: `0` success, `1` runtime or
+network failure (including `401` on `run`), `2` usage error.
+
+### Config file
+
+| OS | Path |
+|---|---|
+| Linux/Unix | `$XDG_CONFIG_HOME/grace-agent/config.json`, or `$HOME/.config/grace-agent/config.json` when `XDG_CONFIG_HOME` is unset or empty |
+| Windows | `%APPDATA%\grace-agent\config.json` (falls back to `$HOME/.config/...` if `APPDATA` is missing) |
+
+The file is a single JSON object:
+
+```json
+{"server":"http://192.168.1.10:8787","token":"<device token>","deviceId":"<id>","name":"My Laptop"}
+```
+
+`pair` creates missing parents as needed; on Unix it creates the `grace-agent` directory
+itself with mode **0700** (an existing directory is left as-is), then writes the config
+atomically through `std.sys.AtomicFile.create(path, 0o600)` + `commit`. New and overwritten
+config files are mode **0600** on Unix (owner read/write only; verified by the tests). On
+Windows the file inherits `%APPDATA%` ACLs — Blood's mode argument is a no-op there, so
+protect the account/profile as usual. `status` and all log output omit the token.
+
+## Security notes
+
+* **Token handling:** the device token is only sent in the `Authorization: Bearer` header to
+  the configured server and stored in the 0600 config file. It is never printed to stdout or
+  stderr (including error paths).
+* **Config permissions:** on Unix the `grace-agent` config directory is created with mode
+  `0700` and the config file with mode `0600` via the atomic-file staging file (overwrites
+  replace it with a fresh `0600` file). On Windows the file and directory rely on `%APPDATA%`
+  ACLs (Blood's mode argument is a no-op there). `pair` does not print the token; `status`
+  prints only non-secret fields.
+* **`--token` on the command line** is visible to other local users through the process list
+  and shell history; prefer `pair` + saved config, and use `--token` only for testing.
+* **Outbound only:** the agent opens outbound TCP connections to the server; it has no
+  listening socket, no inbound firewall rule, and no remote shell/file access. Commands are
+  only accepted from the server response to frames the agent itself sent.
+* **Plain HTTP only:** this build uses plain HTTP/1.1. In production, terminate TLS at a
+  reverse proxy in front of Grace and point the agent at the internal `http://` address (for
+  example `http://grace-server:8787`). Passing an `https://` URL fails immediately with a clear
+  message explaining this rather than silently sending the token in cleartext.
+* **Input validation:** tokens/header values containing whitespace or control characters are
+  rejected before building a request (no header injection). Server URLs must be printable
+  ASCII with no spaces or control characters (so CR/LF cannot inject a request line or
+  header), and hosts are limited to hostname/IPv4/IPv6 characters. IPv6 hosts are always
+  bracketed in the `Host` header (`http://[::1]` sends `Host: [::1]`). Server JSON responses
+  are parsed with `std.json.Cursor`; malformed responses are reported clearly and retried,
+  never trusted. Error messages never include request headers or the token.
+* **Permissions (OS):** on Linux the process needs access to the X display and XTEST; on macOS
+  Screen Recording + Accessibility; on Windows an interactive desktop session (UIPI blocks
+  injecting into elevated windows from a non-elevated process).
+
+## Tests
+
+From `desktop/`:
+
+```sh
+blood test     # 54 tests across cli, protocol, http, config, policy and platform helpers
+blood check    # type & ownership check
+blood lint     # 0 findings
+```
+
+Coverage includes argument parsing and defaults/clamps, pairing-code normalization, pair
+request/response JSON (including error bodies and escaping), frame command parsing with mouse
+and key samples, URL parsing (including IPv4/IPv6/ports/base paths, `https://` rejection,
+whitespace/control/header-injection rejection, host character restrictions, bracketed IPv6
+`Host` headers), HTTP request building, response head parsing, `Content-Length`/chunked/EOF
+framing, chunk decoding, `IoError` retry classification (WouldBlock/EINTR), 413 quality/width
+shrink policy and capped backoff, config parse/encode, and a real-disk config save/load round
+trip that asserts the directory is `0700`, the file is `0600`, and overwriting keeps `0600`.
+
+Manual end-to-end verification performed on Linux (not part of `blood test`, which is
+offline), against Python mock servers on `127.0.0.1`:
+
+* `pair` saved a `0600` config in a `0700` directory, printed no token, and stored the expected
+  JSON; `status` showed only non-secret fields.
+* `run` under Xvfb (`:99`, 1024x768) at `--max-width 640 --fps 8` delivered 640x480 JPEG frames
+  at ~8 fps with the expected `Authorization`, `Content-Type`, `X-Grace-Width`/`X-Grace-Height`
+  headers and executed the returned mouse/key commands; without a display it sent 0-byte
+  heartbeats; a wrong token exited `1` on `401`.
+* Chunked and EOF-delimited responses worked; `http://[::1]:PORT` connected over IPv6 with
+  `Host: [::1]:PORT`.
+* A server that accepted the connection and stalled before headers, or mid-body, produced
+  `timed out waiting for server response` after 15 s for `pair` (exit `1`); `run` retried 1 s
+  later. Connect failures retried with 1 s, 2 s, 4 s backoff.
+* A server returning `413` for the first five frames made the agent lower quality 70 → 55 → 40
+  and width 1280 → 960 → 720 → 640, then succeed on frame 6; a server returning `413` forever
+  drove it to the floor, then to 1-second 0-byte heartbeats with occasional logs (no tight
+  loop).
+
+## Caveats
+
+* **macOS and Windows need on-OS validation.** Their C shims exist in `platform/` and are
+  wired in `package.blood`, but were written/checked on Linux against stub headers, not
+  compiled or run on macOS/Windows here. Screen Recording, Accessibility, UIPI, and DPI
+  behavior must be verified on real machines. See `platform/LINKING.md` for details.
+* **No direct HTTPS.** HTTPS URLs are rejected with an explanatory error. If direct TLS becomes
+  a requirement, add Blood's `http`/`http.tls` packages (which pull extra dependencies) or use
+  a local TLS terminator.
+* **DNS is the OS resolver.** Socket connect/send/receive are bounded by the agent's 15-second
+  request deadline, but resolving a hostname goes through `std.sys.Dns` (the system resolver),
+  which is bounded only by its own configuration (typically a few seconds). Use an IP address
+  in `--server` for a hard guarantee; IP literals and `localhost` bypass DNS.
+* **Frame size cap:** the capture buffer is fixed at 2 MiB to match the server's frame limit.
+  On very large/high-entropy displays a frame that cannot fit even at the adaptive floor
+  (quality 40, width 640) is replaced by heartbeats rather than sent oversized.
+* **No Ctrl-C cleanup.** The process is single-threaded and holds no persistent resources
+  beyond sockets/memory, so it is meant to be stopped by a signal (Ctrl-C / service manager);
+  no graceful shutdown handler is installed.
+* **X11 capture only (no screenshot portal/PipeWire)** on Linux; pure Wayland sessions without
+  XWayland return a capture error and the agent keeps sending heartbeats.
+* **Mouse coordinates** are passed through in the logical space of `grace_last_size()`; the
+  shim maps them back to native pixels (button and wheel events act at the current cursor
+  position — the UI/server should send a move before a click when needed).
+* **No external packages:** the package depends only on Blood's `std`, so there is no
+  `package.lock` or fetch step.

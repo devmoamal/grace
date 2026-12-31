@@ -1,0 +1,80 @@
+/// Grace server entry point.
+namespace server
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback
+}
+
+fn env_flag(name: str) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        v == "1" || std.text.eq_ignore_ascii_case(v, "true") || std.text.eq_ignore_ascii_case(v, "yes")
+    } else {
+        false
+    }
+}
+
+fn parse_port(text: str) -> Option<u16> {
+    let n: Option<u64> = try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+    let .Some(v) = n else { return .None }
+    if v < 1u64 || v > 65535u64 {
+        return .None
+    }
+    .Some(v.to_u16())
+}
+
+fn build_app(data_dir: str, ui_dir: str, secure_cookie: bool) -> Option<App> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let data_path = std.path.join(data_dir, "state.json")
+    let loaded = load_state(data_path)
+    let .Some(p) = loaded else {
+        std.sys.Stdio.eprintln("grace: could not read state file; refusing to start")
+        return .None
+    }
+    let allowed_origins = split_csv(std.sys.Env.var("GRACE_ALLOWED_ORIGINS") ?? "")
+    .Some(App {
+        data_path: data_path
+        data_dir: data_dir.clone()
+        ui_dir: ui_dir.clone()
+        secure_cookie: secure_cookie
+        p: p
+        frames: []
+        queues: []
+        attempts: []
+        allowed_origins: allowed_origins
+    })
+}
+
+fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll } {
+    let port_text = std.sys.Env.var("GRACE_PORT") ?? std.sys.Env.var("PORT") ?? "8787"
+    let .Some(port) = parse_port(port_text) else {
+        std.sys.Stdio.eprintln("grace: PORT must be a number from 1 to 65535")
+        return 1
+    }
+    let data_dir = env_or("GRACE_DATA_DIR", "data")
+    let ui_dir = env_or("GRACE_UI_DIR", "ui/dist")
+    let secure_cookie = env_flag("GRACE_COOKIE_SECURE")
+    let .Some(app) = build_app(data_dir, ui_dir, secure_cookie) else { return 1 }
+    std.sys.Stdio.eprintln("grace: listening on 0.0.0.0:$port (data: $data_dir, ui: $ui_dir)")
+    let failed: bool = try {
+        serve_http(mut app, port)?
+        false
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+    if failed {
+        std.sys.Stdio.eprintln("grace: server stopped with an I/O error")
+        1
+    } else {
+        0
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run()
+    }
+}

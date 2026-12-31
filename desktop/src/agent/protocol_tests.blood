@@ -1,0 +1,113 @@
+namespace agent
+
+priv fn proto_test_pair_err(text: str) -> str {
+    match (try parse_pair_response(text)).err() {
+        .Some(e) => e.message.clone(),
+        .None => "",
+    }
+}
+
+priv fn proto_test_frame_err(text: str) -> str {
+    match (try parse_frame_response(text)).err() {
+        .Some(e) => e.message.clone(),
+        .None => "",
+    }
+}
+
+test "os_name maps every target" {
+    assert os_name(.Linux) == "linux"
+    assert os_name(.MacOs) == "macos"
+    assert os_name(.Windows) == "windows"
+    assert os_name(.Wasm) == "wasm"
+    assert current_os().len() > 0
+}
+
+test "pair_body encodes fields and escapes strings" {
+    let body = pair_body(PairRequest { code: "ABCD1234", name: "Ana's \"Laptop\"\n2", os: "linux", version: "1.0.0" })
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes)
+    assert cur.field("code")?.as_str()? == "ABCD1234"
+    assert cur.field("name")?.as_str()? == "Ana's \"Laptop\"\n2"
+    assert cur.field("os")?.as_str()? == "linux"
+    assert cur.field("version")?.as_str()? == "1.0.0"
+    assert body.starts_with("{")
+    assert body.ends_with("}")
+}
+
+test "parse_pair_response reads a success body" {
+    let r = parse_pair_response("{\"deviceId\":\"dev-42\",\"token\":\"secret-token\",\"serverName\":\"Grace Home\"}")?
+    assert r.device_id == "dev-42"
+    assert r.token == "secret-token"
+    assert r.server_name == "Grace Home"
+}
+
+test "parse_pair_response defaults the server name" {
+    let r = parse_pair_response("{\"deviceId\":\"d\",\"token\":\"t\"}")?
+    assert r.server_name == "Grace"
+    let nulled = parse_pair_response("{\"deviceId\":\"d\",\"token\":\"t\",\"serverName\":null}")?
+    assert nulled.server_name == "Grace"
+}
+
+test "parse_pair_response rejects bad bodies" {
+    assert proto_test_pair_err("{\"deviceId\":\"d\"}").contains("token")
+    assert proto_test_pair_err("{\"token\":\"t\"}").contains("deviceId")
+    assert proto_test_pair_err("not json").contains("unexpected")
+    assert proto_test_pair_err("{\"deviceId\":\"d\",\"token\":5}").contains("unexpected")
+    assert proto_test_pair_err("[]").contains("unexpected")
+}
+
+test "parse_frame_response reads mouse and key commands" {
+    let sample = "{\"ok\":true,\"seq\":42,\"commands\":[{\"t\":0,\"a\":0,\"x\":100,\"y\":200,\"b\":0,\"d\":0},{\"t\":0,\"a\":4,\"x\":10,\"y\":20,\"b\":0,\"d\":-3},{\"t\":0,\"a\":1,\"x\":5,\"y\":6,\"b\":2,\"d\":0},{\"t\":1,\"a\":0,\"c\":65},{\"t\":1,\"a\":1,\"c\":256},{\"t\":9,\"a\":0}]}"
+    let r = parse_frame_response(sample)?
+    assert r.seq == 42
+    assert r.commands.len() == 5
+    assert r.commands[0] == Command.Mouse { a: 0, x: 100, y: 200, b: 0, d: 0 }
+    assert r.commands[1] == Command.Mouse { a: 4, x: 10, y: 20, b: 0, d: -3 }
+    assert r.commands[2] == Command.Mouse { a: 1, x: 5, y: 6, b: 2, d: 0 }
+    assert r.commands[3] == Command.Key { a: 0, c: 65 }
+    assert r.commands[4] == Command.Key { a: 1, c: 256 }
+}
+
+test "parse_frame_response accepts empty and missing commands" {
+    let empty = parse_frame_response("{\"ok\":true,\"seq\":0,\"commands\":[]}")?
+    assert empty.seq == 0
+    assert empty.commands.len() == 0
+    let missing = parse_frame_response("{\"ok\":true,\"seq\":7}")?
+    assert missing.seq == 7
+    assert missing.commands.len() == 0
+    let heartbeat = parse_frame_response("{\"ok\":true}")?
+    assert heartbeat.seq == 0
+    assert heartbeat.commands.len() == 0
+}
+
+test "parse_frame_response rejects bad JSON" {
+    assert proto_test_frame_err("").contains("unexpected")
+    assert proto_test_frame_err("{\"seq\":\"one\"}").contains("unexpected")
+    assert proto_test_frame_err("{\"commands\":\"nope\"}").contains("unexpected")
+    assert proto_test_frame_err("{\"commands\":[{\"t\":0,\"x\":\"bad\"}]}").contains("unexpected")
+}
+
+test "parse_command fills missing numeric fields with zero" {
+    let bytes = std.bytes.of_str("{\"t\":1,\"c\":13}")
+    let cur = std.json.Cursor.new(bytes)
+    let cmd = parse_command(cur)?
+    match cmd {
+        .Some(c) => assert c == Command.Key { a: 0, c: 13 },
+        .None => assert false,
+    }
+    let bytes2 = std.bytes.of_str("{\"t\":7}")
+    let cur2 = std.json.Cursor.new(bytes2)
+    assert parse_command(cur2)?.is_none()
+}
+
+test "parse_error_message extracts API errors" {
+    let msg = parse_error_message("{\"error\":{\"code\":\"invalid_pairing\",\"message\":\"Invalid or expired pairing code\"}}")
+    match msg {
+        .Some(m) => assert m == "Invalid or expired pairing code",
+        .None => assert false,
+    }
+    assert parse_error_message("{\"ok\":true}").is_none()
+    assert parse_error_message("nope").is_none()
+    assert parse_error_message("{\"error\":{\"code\":\"x\"}}").is_none()
+    assert parse_error_message("{\"error\":{\"message\":5}}").is_none()
+}
