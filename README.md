@@ -103,7 +103,7 @@ python3 tests/e2e.py server/build/grace-server # HTTP + security/attack-path e2e
 cd ui && bun run test && bun run typecheck     # 259 Vitest tests + TypeScript
 cd desktop && blood test                       # 54 desktop agent tests
 cd desktop/platform && clang -O2 -Wall -Wextra -Werror linux_smoke.c linux.c -o /tmp/linux_smoke -lX11 -lXtst -ljpeg
-xvfb-run -a /tmp/linux_smoke                   # 496 X11/JPEG/XTest checks
+xvfb-run -a -s "-screen 0 640x480x24" /tmp/linux_smoke                   # 496 X11/JPEG/XTest checks
 node tests/fullstack.js                        # Chromium UI + Blood server + Blood agent + Xvfb
 python3 tests/live_smoke.py http://127.0.0.1:8790  # read-only check of a running deployment
 ```

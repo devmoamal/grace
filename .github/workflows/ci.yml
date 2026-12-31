@@ -120,7 +120,7 @@ jobs:
         working-directory: desktop/platform
         run: |
           clang -std=c11 -O2 -Wall -Wextra -Werror linux_smoke.c linux.c -o /tmp/linux_smoke -lX11 -lXtst -ljpeg
-          xvfb-run -a /tmp/linux_smoke
+          xvfb-run -a -s "-screen 0 640x480x24" /tmp/linux_smoke
       - uses: actions/upload-artifact@v4
         with:
           name: grace-agent-linux
