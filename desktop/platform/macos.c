@@ -46,6 +46,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <dlfcn.h>
 
 #include <ApplicationServices/ApplicationServices.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -56,6 +57,32 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #endif
+
+/*
+ * CGDisplayCreateImage is marked unavailable in the macOS 15 SDK (replaced by
+ * ScreenCaptureKit) even though the symbol remains in CoreGraphics for binary
+ * compatibility. Resolve it at runtime so the same shim still compiles against
+ * macOS 15+ SDKs and uses the system implementation when present.
+ */
+typedef CGImageRef (*grace_display_image_fn)(CGDirectDisplayID);
+
+static CGImageRef grace_display_create_image(CGDirectDisplayID display)
+{
+    static grace_display_image_fn fn = NULL;
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        fn = (grace_display_image_fn)dlsym(RTLD_DEFAULT, "CGDisplayCreateImage");
+        if (fn == NULL) {
+            void *lib = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
+            if (lib != NULL)
+                fn = (grace_display_image_fn)dlsym(lib, "CGDisplayCreateImage");
+        }
+    }
+    if (fn == NULL)
+        return NULL;
+    return fn(display);
+}
 
 /* ------------------------------------------------------------------------ */
 /* Shared state                                                             */
@@ -231,7 +258,7 @@ long grace_capture_jpeg(unsigned char *out, size_t cap, int max_width, int quali
         quality = 100;
 
     CGDirectDisplayID display = CGMainDisplayID();
-    CGImageRef src = CGDisplayCreateImage(display);
+    CGImageRef src = grace_display_create_image(display);
     if (src == NULL)
         return -3; /* no display, or Screen Recording permission missing */
 
