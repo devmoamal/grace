@@ -9,11 +9,11 @@ permissions:
   packages: write
 
 env:
-  BLOOD_VERSION: 0.0.19
+  BLOOD_VERSION: 0.0.28
 
 jobs:
-  release:
-    name: Build release assets, Docker image, and GitHub Release
+  build-linux:
+    name: Build Linux server, agent, and UI
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -55,15 +55,106 @@ jobs:
           blood build agent.main --release -o dist/grace-agent-linux
         env:
           BLOOD_CPU: generic
-      - name: Package release assets
+      - name: Package Linux release assets
         run: |
           mkdir -p dist
-          cp server/build/grace-server "dist/grace-server-linux-x64"
-          cp desktop/dist/grace-agent-linux "dist/grace-agent-linux-x64"
+          cp server/build/grace-server dist/grace-server-linux-x64
+          cp desktop/dist/grace-agent-linux dist/grace-agent-linux-x64
           tar -czf "dist/grace-ui-${GITHUB_REF_NAME}.tar.gz" -C ui dist
           chmod +x dist/grace-server-linux-x64 dist/grace-agent-linux-x64
-          (cd dist && sha256sum grace-server-linux-x64 grace-agent-linux-x64 "grace-ui-${GITHUB_REF_NAME}.tar.gz" > SHA256SUMS.txt)
           ls -lh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-assets
+          path: dist/*
+
+  build-macos:
+    name: Build macOS arm64 desktop agent
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz" \
+            | tar -xz -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          echo "${BLOOD_VERSION}" > "$HOME/.blood/default-version"
+          sudo ln -sf "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood" /usr/local/bin/blood
+          blood --version
+      - name: Build macOS desktop agent (release)
+        working-directory: desktop
+        run: |
+          blood test
+          blood build agent.main --release -o dist/grace-agent-macos-arm64
+          file dist/grace-agent-macos-arm64
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-asset
+          path: desktop/dist/grace-agent-macos-arm64
+
+  build-windows:
+    name: Build Windows x64 desktop agent
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'install-blood.ps1'
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/v${{ env.BLOOD_VERSION }}/tools/install/install.ps1" -OutFile $installer
+          $root = Join-Path $env:RUNNER_TEMP 'blood'
+          & pwsh -NoProfile -File $installer -Version "${{ env.BLOOD_VERSION }}" -InstallRoot $root -NoPathUpdate -SkipDoctor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = Join-Path $root 'bin'
+          if (-not (Test-Path (Join-Path $bin 'blood.exe'))) { throw "blood.exe missing under $bin" }
+          Write-Output $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $bin 'blood.exe') --version
+      - name: Build Windows desktop agent (release)
+        working-directory: desktop
+        shell: pwsh
+        env:
+          BLOOD_CPU: generic
+        run: |
+          blood --version
+          blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood build agent.main --release -o dist\grace-agent-windows-x64.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item dist\grace-agent-windows-x64.exe | Format-List Length,FullName
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-asset
+          path: desktop/dist/grace-agent-windows-x64.exe
+
+  publish:
+    name: Docker image + GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [build-linux, build-macos, build-windows]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Linux assets
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-assets
+          path: dist
+      - name: Download macOS asset
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-asset
+          path: dist
+      - name: Download Windows asset
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-asset
+          path: dist
+      - name: Checksums
+        run: |
+          ls -lh dist
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
       - uses: docker/setup-buildx-action@v3
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -87,7 +178,4 @@ jobs:
           name: Grace ${{ github.ref_name }}
           generate_release_notes: true
           files: |
-            dist/grace-server-linux-x64
-            dist/grace-agent-linux-x64
-            dist/grace-ui-${{ github.ref_name }}.tar.gz
-            dist/SHA256SUMS.txt
+            dist/*

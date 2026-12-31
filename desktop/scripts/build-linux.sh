@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the native Grace desktop agent for this Linux machine into desktop/dist/.
 #
-# Requires: blood 0.0.19+ in PATH, Clang 16+ (BLOOD_CC), and the X11/XTest/libjpeg
+# Requires: blood 0.0.28+ in PATH, Clang 16+ (BLOOD_CC), and the X11/XTest/libjpeg
 # development packages (Debian/Ubuntu: libx11-dev libxtst-dev libjpeg-dev).
 set -euo pipefail
 

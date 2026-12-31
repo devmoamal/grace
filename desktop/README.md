@@ -102,7 +102,7 @@ the pending commands) before capturing the next.
 
 ## Requirements
 
-* **Blood 0.0.19** (`blood` on `PATH`) and **Clang 16+** (or `$BLOOD_CC`).
+* **Blood 0.0.28** (`blood` on `PATH`) and **Clang 16+** (or `$BLOOD_CC`).
 * **Linux**: `libx11-dev`, `libxtst-dev`, `libjpeg-dev` (or `libjpeg-turbo8-dev`), an X display
   (`DISPLAY`; Xorg or Xvfb; pure Wayland works only through XWayland), and the XTEST extension
   for input injection. Capture uses XGetImage on the root window.

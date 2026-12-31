@@ -26,7 +26,7 @@ grace/
 
 ## Quick start (Linux)
 
-Prerequisites: [Blood](https://github.com/anomalyco/blood) 0.0.19, Clang 16+, Bun/Node, and X11 dev libraries for the desktop agent (`libx11-dev libxtst-dev libjpeg-turbo8-dev`).
+Prerequisites: [Blood](https://github.com/anomalyco/blood) 0.0.28, Clang 16+, Bun/Node, and X11 dev libraries for the desktop agent (`libx11-dev libxtst-dev libjpeg-turbo8-dev`).
 
 ```sh
 # Build everything
@@ -74,8 +74,8 @@ The image runs as non-root UID/GID `1000`, uses a read-only friendly runtime, ha
 | OS | Build | Notes |
 |---|---|---|
 | Linux | `desktop/scripts/build-linux.sh` | Built and tested here (X11 / XTest / libjpeg) |
-| macOS | `desktop/scripts/build-macos.sh` on a Mac | CoreGraphics + ImageIO + ApplicationServices; needs Screen Recording + Accessibility permissions; **not runtime-tested in CI** |
-| Windows | `desktop/scripts/build-windows.ps1` on Windows (PowerShell 7) | GDI + WIC + SendInput; **not runtime-tested in CI** |
+| macOS arm64 | `desktop/scripts/build-macos.sh` on a Mac, or release asset `grace-agent-macos-arm64` | CoreGraphics + ImageIO + ApplicationServices; needs Screen Recording + Accessibility permissions; built in CI on macOS 15 arm64 (runtime permissions manual) |
+| Windows x64 | `desktop/scripts/build-windows.ps1` on Windows (PowerShell 7), or release asset `grace-agent-windows-x64.exe` | GDI + WIC + SendInput; built in CI on Windows Server 2022 (runtime interaction manual) |
 
 ## Security
 
@@ -120,7 +120,7 @@ git push origin v1.0.0
 ```
 
 The workflow:
-1. Runs tests and builds release artifacts: `grace-server-linux-x64`, `grace-agent-linux-x64`, `grace-ui-vX.Y.Z.tar.gz`, `SHA256SUMS.txt`.
+1. Runs tests and builds release artifacts: `grace-server-linux-x64`, `grace-agent-linux-x64`, `grace-agent-macos-arm64`, `grace-agent-windows-x64.exe`, `grace-ui-vX.Y.Z.tar.gz`, `SHA256SUMS.txt`.
 2. Builds and pushes the Docker image to `ghcr.io/devmoamal/grace:vX.Y.Z` and `:latest`.
 3. Creates a GitHub Release with generated notes and all assets attached.
 

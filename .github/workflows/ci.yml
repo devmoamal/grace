@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: 0.0.19
+  BLOOD_VERSION: 0.0.28
 
 jobs:
   ui:
@@ -67,11 +67,6 @@ jobs:
         run: blood test
         env:
           BLOOD_CPU: generic
-      - name: Lint
-        working-directory: server
-        run: blood lint --json > /tmp/server-lint.json || true
-        env:
-          BLOOD_CPU: generic
       - name: Build release binary
         working-directory: server
         run: blood build server.main --release -o build/grace-server
@@ -85,7 +80,7 @@ jobs:
           path: server/build/grace-server
 
   desktop:
-    name: Desktop agent (Linux tests / build / X11 smoke)
+    name: Desktop agent Linux (tests / build / X11 smoke)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -125,6 +120,63 @@ jobs:
         with:
           name: grace-agent-linux
           path: desktop/dist/grace-agent-linux
+
+  desktop-macos:
+    name: Desktop agent macOS (build)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz" \
+            | tar -xz -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          echo "${BLOOD_VERSION}" > "$HOME/.blood/default-version"
+          sudo ln -sf "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood" /usr/local/bin/blood
+          blood --version
+      - name: Check / test / build macOS agent
+        working-directory: desktop
+        run: |
+          blood check
+          blood test
+          blood build agent.main --release -o dist/grace-agent-macos-arm64
+          file dist/grace-agent-macos-arm64
+          ls -lh dist/grace-agent-macos-arm64
+
+  desktop-windows:
+    name: Desktop agent Windows (build)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'install-blood.ps1'
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/v${{ env.BLOOD_VERSION }}/tools/install/install.ps1" -OutFile $installer
+          $root = Join-Path $env:RUNNER_TEMP 'blood'
+          & pwsh -NoProfile -File $installer -Version "${{ env.BLOOD_VERSION }}" -InstallRoot $root -NoPathUpdate -SkipDoctor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = Join-Path $root 'bin'
+          if (-not (Test-Path (Join-Path $bin 'blood.exe'))) { throw "blood.exe missing under $bin" }
+          Write-Output $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $bin 'blood.exe') --version
+          Get-Command clang.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          Get-Command lld-link.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+      - name: Check / test / build Windows agent
+        working-directory: desktop
+        shell: pwsh
+        env:
+          BLOOD_CPU: generic
+        run: |
+          blood --version
+          blood check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood build agent.main --release -o dist\grace-agent-windows-x64.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item dist\grace-agent-windows-x64.exe | Format-List Length,FullName
 
   fullstack:
     name: Full-stack (Chromium + Blood server + Blood agent + Xvfb)

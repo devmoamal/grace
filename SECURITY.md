@@ -29,5 +29,6 @@ and coordinated disclosure before publishing details.
 - Blood's built-in `std.crypto` (Argon2id / SHA-256) is marked pre-alpha and
   unaudited upstream. Review this before relying on it in high-assurance
   environments.
-- The macOS and Windows desktop shims are built on their target OSes and are not
-  runtime-tested in CI; validate them on real machines before production use.
+- The macOS and Windows desktop shims are compiled in GitHub Actions on macOS 15
+  arm64 and Windows Server 2022; interactive permissions/injection behavior still
+  needs manual validation on real machines before production use.

@@ -17,7 +17,7 @@ COPY ui/ ./
 RUN bun run build
 
 FROM ubuntu:24.04 AS server-build
-ARG BLOOD_VERSION=0.0.19
+ARG BLOOD_VERSION=0.0.28
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl clang lld \
     && rm -rf /var/lib/apt/lists/*
