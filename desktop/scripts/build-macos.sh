@@ -42,4 +42,5 @@ mkdir -p dist
 out="dist/grace-agent-macos-$arch"
 blood build agent.main --release -o "$out"
 echo "built $out"
-echo "Note: grant Screen Recording and Accessibility permissions to the binary (or its host terminal) in System Settings -> Privacy & Security."
+echo "Note: run scripts/package-macos.sh to build Grace.app (.dmg/.pkg)."
+echo "Grant Screen Recording and Accessibility permissions to Grace in System Settings -> Privacy & Security."

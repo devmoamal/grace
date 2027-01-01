@@ -8,22 +8,22 @@
 
 [Setup]
 AppId={{7E3D1B2A-9C4F-4E7A-9B3B-6F2C1D5A8E10}
-AppName=Grace Agent
+AppName=Grace
 AppVersion={#MyAppVersion}
 AppVerName=Grace Agent {#MyAppVersion}
 AppPublisher=Grace
 AppPublisherURL=https://github.com/devmoamal/grace
 AppSupportURL=https://github.com/devmoamal/grace/issues
-DefaultDirName={localappdata}\Programs\Grace
-DefaultGroupName=Grace Agent
+DefaultDirName={autopf}\Grace
+DefaultGroupName=Grace
 DisableProgramGroupPage=yes
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 OutputBaseFilename=grace-agent-windows-x64-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
 ChangesEnvironment=yes
 UninstallDisplayName=Grace Agent
 
@@ -32,16 +32,21 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "grace-agent.exe"; Flags: ignoreversion
+Source: "grace-agent-help.cmd"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\Grace Agent Help"; Filename: "{app}\grace-agent-help.cmd"; Comment: "Grace Agent pairing and usage help"
+Name: "{autoprograms}\Uninstall Grace Agent"; Filename: "{uninstallexe}"
 
 [Registry]
-Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: NeedsAddPath('{app}')
+Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: NeedsAddPath('{app}')
 
 [Code]
 function NeedsAddPath(Param: string): boolean;
 var
   OrigPath: string;
 begin
-  if not RegQueryStringValue(HKCU, 'Environment', 'Path', OrigPath) then
+  if not RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment', 'Path', OrigPath) then
   begin
     Result := True;
     exit;

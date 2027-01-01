@@ -88,13 +88,15 @@ jobs:
           blood build agent.main --release -o dist/grace-agent-macos-arm64
           file dist/grace-agent-macos-arm64
           VERSION="${GITHUB_REF_NAME#v}"
-          bash scripts/package-macos.sh dist/grace-agent-macos-arm64 "$VERSION" dist/grace-agent-macos-arm64.pkg
-          ls -lh dist/grace-agent-macos-arm64.pkg
+          bash scripts/package-macos.sh dist/grace-agent-macos-arm64 "$VERSION" dist
+          ls -lh dist/grace-agent-macos-arm64.dmg dist/grace-agent-macos-arm64.pkg
       - name: Upload macOS installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: macos-asset
-          path: desktop/dist/grace-agent-macos-arm64.pkg
+          path: |
+            desktop/dist/grace-agent-macos-arm64.dmg
+            desktop/dist/grace-agent-macos-arm64.pkg
 
   build-windows:
     name: Build Windows x64 desktop agent

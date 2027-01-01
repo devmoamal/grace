@@ -116,9 +116,11 @@ the pending commands) before capturing the next.
 
 ## Installers (release assets)
 
-- **macOS arm64:** `grace-agent-macos-arm64.pkg` — built by `scripts/package-macos.sh` on macOS; installs `/usr/local/bin/grace-agent` (`pkgbuild` component package).
-- **Windows x64:** `grace-agent-windows-x64-setup.exe` — built by `scripts/package-windows.ps1` with Inno Setup (`installers/windows/grace-agent.iss`); installs to `%LOCALAPPDATA%\Programs\Grace`, adds it to user PATH, and provides an uninstaller. `scripts/test-windows-installer.ps1` silently installs/runs/uninstalls it in CI.
+- **macOS arm64:** `grace-agent-macos-arm64.dmg` — drag **Grace.app** to the **Applications** folder; `grace-agent-macos-arm64.pkg` also installs **Grace.app** directly into `/Applications`. Built by `scripts/package-macos.sh` on macOS. The app bundle (`installers/macos/main.swift`, `Info.plist.in`, `AppIcon-1024.png`) contains `Contents/MacOS/grace-agent` plus an AppKit launcher with pairing, start/stop, live log and Screen Recording/Accessibility settings shortcuts. The bundle is ad-hoc signed; it is not notarized.
+- **Windows x64:** `grace-agent-windows-x64-setup.exe` — built by `scripts/package-windows.ps1` with Inno Setup (`installers/windows/grace-agent.iss`); installs to `C:\Program Files\Grace`, adds it to the system PATH, creates Start Menu shortcuts (Grace Agent Help + uninstall), and provides an uninstaller. `scripts/test-windows-installer.ps1` silently installs/runs/uninstalls it in CI.
 - **Linux x64:** raw `grace-agent-linux-x64` binary.
+
+On macOS, first launch of the ad-hoc signed app may need right-click → **Open** in Applications if Gatekeeper warns. Pairing can be done in the app window or with `Grace.app/Contents/MacOS/grace-agent pair ...`; Screen Recording and Accessibility permissions are requested for the app in System Settings → Privacy & Security.
 
 ## Build
 
