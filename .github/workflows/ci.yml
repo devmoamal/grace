@@ -141,7 +141,7 @@ jobs:
           blood test
           blood build agent.main --release -o dist/grace-agent-macos-arm64
           file dist/grace-agent-macos-arm64
-          scripts/package-macos.sh dist/grace-agent-macos-arm64 1.0.0 dist/grace-agent-macos-arm64.pkg
+          bash scripts/package-macos.sh dist/grace-agent-macos-arm64 1.0.0 dist/grace-agent-macos-arm64.pkg
           ls -lh dist/grace-agent-macos-arm64.pkg
 
   desktop-windows:
