@@ -141,7 +141,8 @@ jobs:
           blood test
           blood build agent.main --release -o dist/grace-agent-macos-arm64
           file dist/grace-agent-macos-arm64
-          ls -lh dist/grace-agent-macos-arm64
+          scripts/package-macos.sh dist/grace-agent-macos-arm64 1.0.0 dist/grace-agent-macos-arm64.pkg
+          ls -lh dist/grace-agent-macos-arm64.pkg
 
   desktop-windows:
     name: Desktop agent Windows (build)
@@ -176,7 +177,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood build agent.main --release -o dist\grace-agent-windows-x64.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-Item dist\grace-agent-windows-x64.exe | Format-List Length,FullName
+          pwsh -NoProfile -File scripts/package-windows.ps1 -Version 1.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File scripts/test-windows-installer.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item dist\grace-agent-windows-x64-setup.exe | Format-List Length,FullName
 
   fullstack:
     name: Full-stack (Chromium + Blood server + Blood agent + Xvfb)

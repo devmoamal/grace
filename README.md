@@ -71,11 +71,19 @@ The image runs as non-root UID/GID `1000`, uses a read-only friendly runtime, ha
 
 ## Desktop apps
 
+Installers on the [Releases](https://github.com/devmoamal/grace/releases) page:
+
+- **macOS (arm64):** open `grace-agent-macos-arm64.pkg` (installs `/usr/local/bin/grace-agent`; grant Screen Recording + Accessibility permissions).
+- **Windows (x64):** run `grace-agent-windows-x64-setup.exe` (per-user install to `%LOCALAPPDATA%\Programs\Grace`, adds `grace-agent` to your PATH).
+- **Linux (x64):** `grace-agent-linux-x64` binary (or build with the script below).
+
+After installing: `grace-agent pair --server http://<server>:8790 --code XXXX-XXXX` then `grace-agent run`.
+
 | OS | Build | Notes |
 |---|---|---|
 | Linux | `desktop/scripts/build-linux.sh` | Built and tested here (X11 / XTest / libjpeg) |
-| macOS arm64 | `desktop/scripts/build-macos.sh` on a Mac, or release asset `grace-agent-macos-arm64` | CoreGraphics + ImageIO + ApplicationServices; needs Screen Recording + Accessibility permissions; built in CI on macOS 15 arm64 (runtime permissions manual) |
-| Windows x64 | `desktop/scripts/build-windows.ps1` on Windows (PowerShell 7), or release asset `grace-agent-windows-x64.exe` | GDI + WIC + SendInput; built in CI on Windows Server 2022 (runtime interaction manual) |
+| macOS arm64 | Download `grace-agent-macos-arm64.pkg` from Releases, or `desktop/scripts/build-macos.sh` on a Mac | Installs `/usr/local/bin/grace-agent`; CoreGraphics + ImageIO + ApplicationServices; needs Screen Recording + Accessibility permissions |
+| Windows x64 | Download `grace-agent-windows-x64-setup.exe` from Releases, or `desktop/scripts/build-windows.ps1` on Windows (PowerShell 7) | Per-user installer adds `grace-agent` to PATH; GDI + WIC + SendInput |
 
 ## Security
 
@@ -120,7 +128,7 @@ git push origin v1.0.0
 ```
 
 The workflow:
-1. Runs tests and builds release artifacts: `grace-server-linux-x64`, `grace-agent-linux-x64`, `grace-agent-macos-arm64`, `grace-agent-windows-x64.exe`, `grace-ui-vX.Y.Z.tar.gz`, `SHA256SUMS.txt`.
+1. Runs tests and builds release artifacts: `grace-server-linux-x64`, `grace-agent-linux-x64`, **`grace-agent-macos-arm64.pkg`** (macOS installer), **`grace-agent-windows-x64-setup.exe`** (Windows installer), `grace-ui-vX.Y.Z.tar.gz`, `SHA256SUMS.txt`.
 2. Builds and pushes the Docker image to `ghcr.io/devmoamal/grace:vX.Y.Z` and `:latest`.
 3. Creates a GitHub Release with generated notes and all assets attached.
 

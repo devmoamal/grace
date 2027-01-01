@@ -114,6 +114,12 @@ the pending commands) before capturing the next.
   Build Tools, Windows SDK, Clang 16+, `lld-link`), and the system libraries listed above. Run
   the build on Windows.
 
+## Installers (release assets)
+
+- **macOS arm64:** `grace-agent-macos-arm64.pkg` — built by `scripts/package-macos.sh` on macOS; installs `/usr/local/bin/grace-agent` (`pkgbuild` component package).
+- **Windows x64:** `grace-agent-windows-x64-setup.exe` — built by `scripts/package-windows.ps1` with Inno Setup (`installers/windows/grace-agent.iss`); installs to `%LOCALAPPDATA%\Programs\Grace`, adds it to user PATH, and provides an uninstaller. `scripts/test-windows-installer.ps1` silently installs/runs/uninstalls it in CI.
+- **Linux x64:** raw `grace-agent-linux-x64` binary.
+
 ## Build
 
 From `desktop/`:
